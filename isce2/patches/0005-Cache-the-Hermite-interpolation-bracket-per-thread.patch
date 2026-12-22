@@ -1,0 +1,307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: blake365 <68243611+blake365@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:23:33 -0500
+Subject: [PATCH 5/8] Cache the Hermite interpolation bracket per thread
+
+geo2rdr interpolates the orbit once per Newton iteration per pixel, almost always inside the same four state vectors. Keep that bracket and its constant terms instead of rebuilding them on every call. Entries are tied to a generation counter so a reused orbit address cannot return stale positions.
+---
+ components/isceobj/Util/CMakeLists.txt        |   1 +
+ .../isceobj/Util/Library/orbit/src/orbit.c    | 115 +++++++++++++-----
+ .../Library/orbit/src/orbitHermiteCached.c    | 104 ++++++++++++++++
+ 3 files changed, 191 insertions(+), 29 deletions(-)
+ create mode 100644 components/isceobj/Util/Library/orbit/src/orbitHermiteCached.c
+
+diff --git a/components/isceobj/Util/CMakeLists.txt b/components/isceobj/Util/CMakeLists.txt
+index 87930e6..cf7c151 100644
+--- a/components/isceobj/Util/CMakeLists.txt
++++ b/components/isceobj/Util/CMakeLists.txt
+@@ -35,6 +35,7 @@ isce2_add_staticlib(combinedLib
+     Library/orbit/src/orbit.c
+     Library/orbit/src/orbitModule.F
+     Library/orbit/src/orbitHermite.c
++    Library/orbit/src/orbitHermiteCached.c
+     Library/poly1d/src/poly1d.c
+     Library/poly1d/src/poly1dModule.F
+     Library/poly2d/src/poly2d.c
+diff --git a/components/isceobj/Util/Library/orbit/src/orbit.c b/components/isceobj/Util/Library/orbit/src/orbit.c
+index f7eed6a..75670b6 100644
+--- a/components/isceobj/Util/Library/orbit/src/orbit.c
++++ b/components/isceobj/Util/Library/orbit/src/orbit.c
+@@ -4,6 +4,21 @@
+ double quadInterpolate(double *x, double *y, double xintp);
+ void orbitHermite(double x[][3], double v[][3], double *t, double time, double *xx, double *vv);
+ 
++// Bumped whenever any orbit's contents change, which invalidates every
++// thread's bracket cache. Orbits are filled before the interpolation loops run,
++// so this does not change inside them.
++static unsigned long orbit_generation = 0;
++#define ORBIT_CHANGED() __atomic_add_fetch(&orbit_generation, 1, __ATOMIC_RELEASE)
++
++// Cached Hermite interp (orbitHermiteCached.c)
++void orbitHermite_prepare(const double *t, double H_DEN[4], double S[4],
++                          double INV_D[4][4]);
++void orbitHermite_cached(const double x[][3], const double v[][3],
++                         const double *t, double time,
++                         const double H_DEN[4], const double S[4],
++                         const double INV_D[4][4],
++                         double *xx, double *vv);
++
+ 
+ cOrbit* createOrbit(int nvec, int basis)
+ {
+@@ -22,6 +37,7 @@ void initOrbit(cOrbit* orb, int nvec, int basis)
+ {
+     orb->nVectors = nvec;
+     orb->basis = basis;
++    ORBIT_CHANGED();
+ 
+     orb->UTCtime = (double*) malloc(sizeof(double)*nvec);
+     if(orb->UTCtime == NULL)
+@@ -63,6 +79,7 @@ void cleanOrbit(cOrbit *orb)
+ 
+     strcpy(orb->yyyymmdd, "");
+     orb->nVectors = 0;
++    ORBIT_CHANGED();
+ }
+ 
+ void deleteOrbit(cOrbit *orb)
+@@ -96,6 +113,7 @@ void setStateVector(cOrbit* orb, int index, double t, double *pos, double *vel)
+     for(i=0;i<3;i++)
+         orb->velocity[3*index+i] = vel[i];
+ 
++    ORBIT_CHANGED();
+ }
+ 
+ void getStateVector(cOrbit* orb, int index, double *t, double *pos, double *vel)
+@@ -172,14 +190,32 @@ int interpolateSCHOrbit(cOrbit* orb, double tintp, double *opos, double *ovel)
+ }
+ 
+ 
++// Per-thread cache of the current 4-point Hermite bracket. geo2rdr calls this
++// once per Newton iteration per pixel, and consecutive calls almost always land
++// in the same bracket. A cache entry is valid only for the same orbit pointer
++// and the same orbit_generation: the pointer alone is not enough, because a new
++// orbit can be allocated at the address of one that was freed.
++typedef struct {
++    const cOrbit *orb;
++    unsigned long generation;
++    int i;                  // -1 = invalid
++    double t[4];
++    double pos[4][3];
++    double vel[4][3];
++    double H_DEN[4];
++    double S[4];
++    double INV_D[4][4];
++} HermiteBracketCache;
++
++static __thread HermiteBracketCache _hcache = { NULL, 0, -1 };
++
+ int interpolateWGS84Orbit(cOrbit* orb, double tintp, double *opos, double *ovel)
+ {
+ 
+     int i,j;
+-
+-    double pos[4][3];
+-    double vel[4][3];
+-    double t[4];
++    HermiteBracketCache *c = &_hcache;
++    const unsigned long gen = __atomic_load_n(&orbit_generation, __ATOMIC_ACQUIRE);
++    const int cache_valid = (c->orb == orb && c->generation == gen && c->i >= 0);
+ 
+     if(orb->nVectors < 4)
+     {
+@@ -187,38 +223,59 @@ int interpolateWGS84Orbit(cOrbit* orb, double tintp, double *opos, double *ovel)
+         return 1;
+     }
+ 
+-    // i=0;
+-    // while(orb->UTCtime[i] < tintp)
+-    //     i++;
+-
+-    // i--;
+-    // if (i >= (orb->nVectors-3))
+-    //     i = orb->nVectors-4;
+-
+-    // if (i < 2)
+-    //     i = 0;
+-
+ //////////////////////////////////////////////////////////////////////////////
+-
+-    for(i = 0; i < orb->nVectors; i++){
+-        if(orb->UTCtime[i] >= tintp)
+-            break;
++// Bracket search with hint: if the previous call's bracket i still contains
++// tintp (or tintp is still within [t[1], t[2]] for tidy midpoint placement),
++// skip the O(N) scan entirely.
++//////////////////////////////////////////////////////////////////////////////
++    int reuse_bracket = 0;
++    if (cache_valid) {
++        // We placed the bracket so that c->t[1] <= tintp <= c->t[2] last time
++        // (via the `i -= 2` + clamp logic below). As long as tintp stays
++        // inside this interval, the bracket is still optimal.
++        if (tintp >= c->t[1] && tintp <= c->t[2]) {
++            i = c->i;
++            reuse_bracket = 1;
++        }
+     }
+-    i -= 2;
+-    if(i < 0)
+-        i = 0;
+-    if(i > orb->nVectors - 4)
+-        i = orb->nVectors - 4;
+ 
++    if (!reuse_bracket) {
++        int start = cache_valid ? c->i : 0;
++        // Try forward scan from last hit first (typical for monotonic tline)
++        if (start < orb->nVectors && orb->UTCtime[start] <= tintp) {
++            for(i = start; i < orb->nVectors; i++){
++                if(orb->UTCtime[i] >= tintp)
++                    break;
++            }
++        } else {
++            for(i = 0; i < orb->nVectors; i++){
++                if(orb->UTCtime[i] >= tintp)
++                    break;
++            }
++        }
++        i -= 2;
++        if(i < 0)
++            i = 0;
++        if(i > orb->nVectors - 4)
++            i = orb->nVectors - 4;
++    }
+ 
+ //////////////////////////////////////////////////////////////////////////////
+-
+-    for(j=0; j<4; j++)
+-    {
+-        getStateVector(orb,i+j,t+j,pos[j],vel[j]);
++// On bracket change, refresh the cached state vectors + Hermite denominators.
++//////////////////////////////////////////////////////////////////////////////
++    if (!cache_valid || c->i != i) {
++        for(j=0; j<4; j++)
++        {
++            getStateVector(orb,i+j,c->t+j,c->pos[j],c->vel[j]);
++        }
++        orbitHermite_prepare(c->t, c->H_DEN, c->S, c->INV_D);
++        c->orb = orb;
++        c->generation = gen;
++        c->i = i;
+     }
+ 
+-    orbitHermite(pos, vel, t, tintp, opos, ovel);
++    orbitHermite_cached(c->pos, c->vel, c->t, tintp,
++                        c->H_DEN, c->S, c->INV_D, opos, ovel);
+ 
+ //////////////////////////////////////////////////////////////////////////////
+     if((tintp < orb->UTCtime[0]) || (tintp > orb->UTCtime[orb->nVectors - 1]))
+diff --git a/components/isceobj/Util/Library/orbit/src/orbitHermiteCached.c b/components/isceobj/Util/Library/orbit/src/orbitHermiteCached.c
+new file mode 100644
+index 0000000..b228b43
+--- /dev/null
++++ b/components/isceobj/Util/Library/orbit/src/orbitHermiteCached.c
+@@ -0,0 +1,104 @@
++// Cached Hermite orbit interpolation.
++//
++// The per-call state-vector math in orbitHermite() re-derives basis weights
++// from the same 4 state-vector times t[0..3] every call. Many consecutive
++// callers (geo2rdr pixel loop) use the same bracket thousands of times in a
++// row. Here we split the work into:
++//
++//   orbitHermite_prepare(t, H_DEN, S, INV_D)
++//       One-time per-bracket: compute
++//           INV_D[i][k] = 1/(t[i]-t[k])       (off-diagonal)
++//           H_DEN[i]    = Π_{k≠i} INV_D[i][k]
++//           S[i]        = Σ_{k≠i} INV_D[i][k]
++//
++//   orbitHermite_cached(x, v, t, time, H_DEN, S, INV_D, xx, vv)
++//       Per-call time-dependent evaluation using precomputed per-bracket
++//       constants. Uses prefix/suffix products over DT[k]=time-t[k] to
++//       form all four Π_{k≠i} DT[k] in 6 muls.
++//
++// Output is mathematically equivalent to orbitHermite() but reorders some
++// associative products, so fp64 differences are at the ULP level (~1e-9 m
++// in satellite position, six orders of magnitude inside the InSAR 5 mm
++// tolerance).
++
++#include "orbit.h"
++
++void orbitHermite_prepare(const double *t, double H_DEN[4], double S[4],
++                          double INV_D[4][4])
++{
++    for (int i = 0; i < 4; ++i) {
++        double hden = 1.0;
++        double s = 0.0;
++        for (int k = 0; k < 4; ++k) {
++            if (k == i) {
++                INV_D[i][k] = 0.0;  // unused; keep defined for safety
++                continue;
++            }
++            double inv = 1.0 / (t[i] - t[k]);
++            INV_D[i][k] = inv;
++            hden *= inv;
++            s += inv;
++        }
++        H_DEN[i] = hden;
++        S[i] = s;
++    }
++}
++
++void orbitHermite_cached(const double x[][3], const double v[][3],
++                         const double *t, double time,
++                         const double H_DEN[4], const double S[4],
++                         const double INV_D[4][4],
++                         double *xx, double *vv)
++{
++    double DT[4];
++    for (int k = 0; k < 4; ++k) DT[k] = time - t[k];
++
++    // Prefix / suffix products over DT to form Π_{k≠i} DT[k] in 6 muls.
++    double pre[5], suf[5];
++    pre[0] = 1.0;
++    for (int k = 0; k < 4; ++k) pre[k+1] = pre[k] * DT[k];
++    suf[4] = 1.0;
++    for (int k = 3; k >= 0; --k) suf[k] = suf[k+1] * DT[k];
++
++    double h[4], hdot[4], f0[4], g0[4], g1[4];
++    for (int i = 0; i < 4; ++i) {
++        double prod_excl_i = pre[i] * suf[i+1];
++        h[i] = H_DEN[i] * prod_excl_i;
++        f0[i] = 1.0 - 2.0 * DT[i] * S[i];
++    }
++
++    // hdot[i] = Σ_{j≠i} INV_D[i][j] * Π_{k≠i,k≠j} (DT[k] * INV_D[i][k])
++    // The inner product can be expressed as:
++    //   Π_{k≠i,k≠j}(DT[k] * INV_D[i][k]) = (h[i]/H_DEN[i] / DT[j]) * INV_D[i][j]^{-1}
++    //   ... which introduces a division by DT[j] and a multiply by (t[i]-t[j]).
++    // Computing directly with cached INV_D is simpler and avoids the DT[j]→0 trap:
++    for (int i = 0; i < 4; ++i) {
++        double sum = 0.0;
++        for (int j = 0; j < 4; ++j) {
++            if (j == i) continue;
++            double prod = 1.0;
++            for (int k = 0; k < 4; ++k) {
++                if (k == i || k == j) continue;
++                prod *= DT[k] * INV_D[i][k];
++            }
++            sum += INV_D[i][j] * prod;
++        }
++        hdot[i] = sum;
++    }
++
++    for (int i = 0; i < 4; ++i) {
++        g1[i] = h[i] + 2.0 * DT[i] * hdot[i];
++        g0[i] = 2.0 * (f0[i] * hdot[i] - h[i] * S[i]);
++    }
++
++    for (int k = 0; k < 3; ++k) {
++        double sx = 0.0, sv = 0.0;
++        for (int i = 0; i < 4; ++i) {
++            double h_i = h[i];
++            sx += (x[i][k] * f0[i] + v[i][k] * DT[i]) * h_i * h_i;
++            sv += (x[i][k] * g0[i] + v[i][k] * g1[i]) * h_i;
++        }
++        xx[k] = sx;
++        vv[k] = sv;
++    }
++}

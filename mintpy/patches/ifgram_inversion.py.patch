@@ -1,0 +1,78 @@
+diff --git a/mintpy/ifgram_inversion.py b/mintpy/ifgram_inversion.py
+index 16c8e1d..a1cdf75 100644
+--- a/mintpy/ifgram_inversion.py
++++ b/mintpy/ifgram_inversion.py
+@@ -845,7 +845,7 @@ def run_ifgram_inversion_patch(ifgram_file, box=None, ref_phase=None, obs_ds_nam
+ 
+                 # save result to output matrices
+                 ts[:, idx] = tsi.flatten()
+-                inv_quality[idx] = inv_quali
++                inv_quality[idx] = np.asarray(inv_quali).item()
+                 num_inv_obs[idx] = num_obsi
+ 
+                 prog_bar.update(i+1, every=200, suffix=f'{i+1}/{num_pixel2inv_part} pixels')
+@@ -853,24 +853,49 @@ def run_ifgram_inversion_patch(ifgram_file, box=None, ref_phase=None, obs_ds_nam
+ 
+     # 2.3 weighted inversion - pixel-by-pixel
+     else:
+-        print('estimating time-series via WLS pixel-by-pixel ...')
+-        prog_bar = ptime.progressBar(maxValue=num_pixel2inv)
+-        for i in range(num_pixel2inv):
+-            idx = idx_pixel2inv[i]
++        # Opt-in with MINTPY_WLS_KERNEL=numba. Covers the default settings
++        # only: min_norm_velocity with temporalCoherence.
++        _use_numba = (
++            os.environ.get('MINTPY_WLS_KERNEL', '').lower() == 'numba'
++            and min_norm_velocity
++            and inv_quality_name == 'temporalCoherence'
++        )
++        if _use_numba:
++            try:
++                from mintpy._wls_numba import run_wls_numba
++                print('estimating time-series via WLS (Numba kernel, parallel) ...')
++                _mask_invert = np.zeros(num_pixel, dtype=np.bool_)
++                _mask_invert[idx_pixel2inv] = True
++                run_wls_numba(
++                    stack_obs, weight_sqrt, B, tbase_diff,
++                    _mask_invert, num_date,
++                    min_redundancy=min_redundancy,
++                    out_ts=ts, out_inv_quality=inv_quality,
++                    out_num_inv_obs=num_inv_obs,
++                )
++            except Exception as _e:
++                print(f'Numba kernel failed ({_e!r}); falling back to scipy pixel loop.')
++                _use_numba = False
++
++        if not _use_numba:
++            print('estimating time-series via WLS pixel-by-pixel ...')
++            prog_bar = ptime.progressBar(maxValue=num_pixel2inv)
++            for i in range(num_pixel2inv):
++                idx = idx_pixel2inv[i]
+ 
+-            # run
+-            tsi, inv_quali, num_obsi = estimate_timeseries(
+-                y=stack_obs[:, idx],
+-                weight_sqrt=weight_sqrt[:, idx],
+-                **kwargs)
++                # run
++                tsi, inv_quali, num_obsi = estimate_timeseries(
++                    y=stack_obs[:, idx],
++                    weight_sqrt=weight_sqrt[:, idx],
++                    **kwargs)
+ 
+-            # save result to output matrices
+-            ts[:, idx] = tsi.flatten()
+-            inv_quality[idx] = inv_quali
+-            num_inv_obs[idx] = num_obsi
++                # save result to output matrices
++                ts[:, idx] = tsi.flatten()
++                inv_quality[idx] = np.asarray(inv_quali).item()
++                num_inv_obs[idx] = num_obsi
+ 
+-            prog_bar.update(i+1, every=200, suffix=f'{i+1}/{num_pixel2inv} pixels')
+-        prog_bar.close()
++                prog_bar.update(i+1, every=200, suffix=f'{i+1}/{num_pixel2inv} pixels')
++            prog_bar.close()
+     del weight_sqrt
+ 
+     # 2.4 time-series std. dev. - pixel-by-pixel

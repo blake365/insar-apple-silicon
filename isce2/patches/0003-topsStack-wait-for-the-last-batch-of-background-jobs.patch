@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: blake365 <68243611+blake365@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:23:33 -0500
+Subject: [PATCH 3/8] topsStack: wait for the last batch of background jobs
+
+A barrier was written only after every numProcess jobs, so a run file could exit while the remainder was still running.
+---
+ contrib/stack/topsStack/Stack.py | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/contrib/stack/topsStack/Stack.py b/contrib/stack/topsStack/Stack.py
+index 580ac6c..0031f66 100644
+--- a/contrib/stack/topsStack/Stack.py
++++ b/contrib/stack/topsStack/Stack.py
+@@ -1667,6 +1667,11 @@ class run(object):
+ 
+ 
+     def finalize(self):
++        # Always flush a final `wait` — write_wrapper_config2run_file only emits
++        # a barrier every numProcess configs, so the trailing remainder batch
++        # can orphan background jobs if the total isn't divisible by numProcess.
++        # `wait` with no children is a no-op, so this is safe for serial runs too.
++        self.runf.write('wait\n')
+         self.runf.close()
+         #writeJobFile(self.run_outname)
+ 

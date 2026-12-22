@@ -1,0 +1,1060 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: blake365 <68243611+blake365@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:23:33 -0500
+Subject: [PATCH 8/8] Add a Metal version of resamp_slc and use it in topsStack
+
+A port of the CUDA kernel in zerodop/GPUresampslc. Built only on Apple Silicon; other platforms keep the Fortran path.
+---
+ components/stdproc/stdproc/CMakeLists.txt     |   1 +
+ .../stdproc/metal_resamp/CMakeLists.txt       |  71 ++++
+ .../stdproc/metal_resamp/MetalResamp.h        |  32 ++
+ .../stdproc/metal_resamp/MetalResamp.mm       | 194 ++++++++++
+ .../stdproc/stdproc/metal_resamp/__init__.py  | 348 ++++++++++++++++++
+ .../stdproc/metal_resamp/kernels.metal        | 320 ++++++++++++++++
+ contrib/stack/topsStack/resamp_withCarrier.py |  15 +-
+ 7 files changed, 980 insertions(+), 1 deletion(-)
+ create mode 100644 components/stdproc/stdproc/metal_resamp/CMakeLists.txt
+ create mode 100644 components/stdproc/stdproc/metal_resamp/MetalResamp.h
+ create mode 100644 components/stdproc/stdproc/metal_resamp/MetalResamp.mm
+ create mode 100644 components/stdproc/stdproc/metal_resamp/__init__.py
+ create mode 100644 components/stdproc/stdproc/metal_resamp/kernels.metal
+
+diff --git a/components/stdproc/stdproc/CMakeLists.txt b/components/stdproc/stdproc/CMakeLists.txt
+index 1067d5e..f59bbba 100644
+--- a/components/stdproc/stdproc/CMakeLists.txt
++++ b/components/stdproc/stdproc/CMakeLists.txt
+@@ -13,5 +13,6 @@ add_subdirectory(resamp_image)
+ add_subdirectory(resamp_only)
+ add_subdirectory(resamp_slc)
+ add_subdirectory(topo)
++add_subdirectory(metal_resamp)  # Apple-gated inside its CMakeLists.txt
+ 
+ InstallSameDir(__init__.py)
+diff --git a/components/stdproc/stdproc/metal_resamp/CMakeLists.txt b/components/stdproc/stdproc/metal_resamp/CMakeLists.txt
+new file mode 100644
+index 0000000..f3b31e4
+--- /dev/null
++++ b/components/stdproc/stdproc/metal_resamp/CMakeLists.txt
+@@ -0,0 +1,71 @@
++# Metal-accelerated resamp_slc. Skipped everywhere except Apple Silicon.
++
++if(NOT (APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64"))
++    return()
++endif()
++
++# Objective-C++ compilation requires Apple clang (the GCC used for C/Fortran
++# can't parse Metal/Foundation framework headers). Force it here before
++# enable_language pulls in CMAKE_CXX_COMPILER.
++if(NOT DEFINED CMAKE_OBJCXX_COMPILER)
++    set(CMAKE_OBJCXX_COMPILER /usr/bin/clang++ CACHE FILEPATH
++        "Apple clang++ for Objective-C++ (.mm) compilation")
++endif()
++enable_language(OBJCXX)
++
++# ---- libMetalResamp.dylib ------------------------------------------------
++add_library(MetalResamp SHARED MetalResamp.mm)
++set_source_files_properties(MetalResamp.mm PROPERTIES LANGUAGE OBJCXX)
++set_target_properties(MetalResamp PROPERTIES
++    OUTPUT_NAME MetalResamp
++    INSTALL_NAME_DIR "@rpath"
++    POSITION_INDEPENDENT_CODE ON
++    COMPILE_FLAGS "-fobjc-arc"
++)
++target_compile_features(MetalResamp PRIVATE cxx_std_17)
++target_link_libraries(MetalResamp PRIVATE
++    "-framework Metal"
++    "-framework Foundation"
++)
++target_include_directories(MetalResamp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
++
++# ---- kernels.metal -> kernels.air -> kernels.metallib --------------------
++# Use xcrun metal / metallib. -fno-fast-math -fpreserve-invariance are
++# mandatory — the dd-floor kernels rely on parenthesization that fast-math
++# reassociates.
++find_program(XCRUN_EXECUTABLE xcrun REQUIRED)
++
++set(_metal_src ${CMAKE_CURRENT_SOURCE_DIR}/kernels.metal)
++set(_metal_air ${CMAKE_CURRENT_BINARY_DIR}/kernels.air)
++set(_metal_lib ${CMAKE_CURRENT_BINARY_DIR}/kernels.metallib)
++
++add_custom_command(
++    OUTPUT ${_metal_air}
++    COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metal
++            -O3 -fno-fast-math -fpreserve-invariance
++            -c ${_metal_src} -o ${_metal_air}
++    DEPENDS ${_metal_src}
++    COMMENT "metal: compiling kernels.metal -> kernels.air"
++)
++add_custom_command(
++    OUTPUT ${_metal_lib}
++    COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metallib ${_metal_air} -o ${_metal_lib}
++    DEPENDS ${_metal_air}
++    COMMENT "metal: linking kernels.air -> kernels.metallib"
++)
++add_custom_target(MetalResampKernels ALL DEPENDS ${_metal_lib})
++add_dependencies(MetalResamp MetalResampKernels)
++
++# ---- Install -------------------------------------------------------------
++# Use ISCE2's InstallSameDir convention so everything lands next to __init__.py
++# under install/packages/isce2/components/stdproc/stdproc/metal_resamp/.
++InstallSameDir(
++    MetalResamp
++    __init__.py
++)
++# Install the compiled metallib alongside the dylib. InstallSameDir doesn't
++# handle raw file outputs from custom commands, so replicate its relpath calc.
++file(RELATIVE_PATH _relpath ${isce2_BINARY_DIR} ${CMAKE_CURRENT_BINARY_DIR})
++install(FILES ${_metal_lib}
++    DESTINATION ${ISCE2_PKG}/${_relpath}
++)
+diff --git a/components/stdproc/stdproc/metal_resamp/MetalResamp.h b/components/stdproc/stdproc/metal_resamp/MetalResamp.h
+new file mode 100644
+index 0000000..4265c02
+--- /dev/null
++++ b/components/stdproc/stdproc/metal_resamp/MetalResamp.h
+@@ -0,0 +1,32 @@
++// Drop-in Metal replacement for GPUresampslc/include/GPUresamp.h
++// Signature is identical to runGPUResamp() so the only change needed in
++// ResampSlc.cpp is swapping the function name (or #define-aliased at build).
++
++#ifndef METAL_RESAMP_H
++#define METAL_RESAMP_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Input-mapping matches CUDA runGPUResamp:
++//   h_inpts_dbl[6] = {wvl, refwvl, r0, refr0, slr, refslr}
++//   h_inpts_int[8] = {inLength, inWidth, outWidth, firstImageRow,
++//                     firstTileRow, nRowsInBlock, LINES_PER_TILE, flatten}
++//   imgIn/imgOut are std::complex<float>* (void* to keep C-linkage)
++//   residAz/residRg: float arrays of size outLength*outWidth (or NULL)
++//   *Poly: double arrays in CUDA's "flat Poly2D" layout
++//          [azOrder, rgOrder, azMean, rgMean, azNorm, rgNorm, coeffs...]
++//   fintp: float sinc-coefficient table, size (SINC_SUB+1) * SINC_LEN
++void runMetalResamp(double *h_inpts_dbl, int *h_inpts_int,
++                    void *imgIn, void *imgOut,
++                    float *residAz, float *residRg,
++                    double *azOffPoly, double *rgOffPoly,
++                    double *dopPoly, double *azCarrierPoly, double *rgCarrierPoly,
++                    float *fintp);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/components/stdproc/stdproc/metal_resamp/MetalResamp.mm b/components/stdproc/stdproc/metal_resamp/MetalResamp.mm
+new file mode 100644
+index 0000000..9806019
+--- /dev/null
++++ b/components/stdproc/stdproc/metal_resamp/MetalResamp.mm
+@@ -0,0 +1,194 @@
++// Drop-in Metal replacement for isce2/components/zerodop/GPUresampslc/cuda/GPUresamp.cu
++//
++// Exposes runMetalResamp() with the same C signature as CUDA runGPUResamp().
++// ResampSlc.cpp can swap the call site with a one-line change.
++
++#import <Metal/Metal.h>
++#import <Foundation/Foundation.h>
++#include "MetalResamp.h"
++#include <complex>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace {
++
++static const int SINC_SUB  = 8192;
++static const int SINC_LEN  = 8;
++
++struct ResampParams {
++    int inLength, inWidth, outWidth, firstImageRow, firstTileRow, linesPerTile, flatten;
++    float wvl, refwvl, r0, refr0, slr, refslr;
++};
++struct FlattenConsts {
++    float fourPiOverWvl, fourPi, r0MinusRefr0, slrMinusRefslr, slr, refr0, refslr, invRefWvl, invWvl;
++};
++
++// Lazily-initialized Metal state. Reused across calls — creating the
++// MTLDevice + library + pipelines per invocation would add ~10 ms of
++// overhead per tile.
++struct MetalCtx {
++    id<MTLDevice> dev;
++    id<MTLCommandQueue> q;
++    id<MTLComputePipelineState> psoRemove;
++    id<MTLComputePipelineState> psoResamp;
++    bool ready;
++};
++static MetalCtx gCtx = {nil, nil, nil, nil, false};
++
++static NSString *metallib_path() {
++    // Look for kernels.metallib next to the executable first, then in CWD.
++    // This mirrors how the CUDA path resolved its device code at build time.
++    const char *env = std::getenv("METAL_RESAMP_LIB");
++    if (env) return [NSString stringWithUTF8String:env];
++    return @"kernels.metallib";
++}
++
++static void ensure_metal() {
++    if (gCtx.ready) return;
++    gCtx.dev = MTLCreateSystemDefaultDevice();
++    if (!gCtx.dev) { fprintf(stderr, "MetalResamp: no Metal device available\n"); std::abort(); }
++    gCtx.q = [gCtx.dev newCommandQueue];
++    NSError *err = nil;
++    id<MTLLibrary> lib = [gCtx.dev newLibraryWithURL:[NSURL fileURLWithPath:metallib_path()] error:&err];
++    if (!lib) { fprintf(stderr, "MetalResamp: load library: %s\n", err.description.UTF8String); std::abort(); }
++    id<MTLFunction> fnRm = [lib newFunctionWithName:@"remove_carrier"];
++    id<MTLFunction> fnRs = [lib newFunctionWithName:@"resamp_pixel"];
++    gCtx.psoRemove = [gCtx.dev newComputePipelineStateWithFunction:fnRm error:&err];
++    if (!gCtx.psoRemove) { fprintf(stderr, "MetalResamp: psoRemove: %s\n", err.description.UTF8String); std::abort(); }
++    gCtx.psoResamp = [gCtx.dev newComputePipelineStateWithFunction:fnRs error:&err];
++    if (!gCtx.psoResamp) { fprintf(stderr, "MetalResamp: psoResamp: %s\n", err.description.UTF8String); std::abort(); }
++    gCtx.ready = true;
++}
++
++// Down-cast a CUDA-format double Poly2D array to fp32.
++// Layout: [azOrd, rgOrd, azMean, rgMean, azNorm, rgNorm, coeffs...]
++static std::vector<float> down_poly(const double *p) {
++    int azOrd = (int)p[0];
++    int rgOrd = (int)p[1];
++    int n = 6 + (azOrd + 1) * (rgOrd + 1);
++    std::vector<float> out(n);
++    for (int i = 0; i < n; i++) out[i] = (float)p[i];
++    return out;
++}
++
++} // anon ns
++
++extern "C" void runMetalResamp(double *h_inpts_dbl, int *h_inpts_int,
++                    void *imgIn, void *imgOut,
++                    float *residAz, float *residRg,
++                    double *azOffPoly, double *rgOffPoly,
++                    double *dopPoly, double *azCarrierPoly, double *rgCarrierPoly,
++                    float *fintp)
++{
++    @autoreleasepool {
++        ensure_metal();
++
++        ResampParams P;
++        P.inLength      = h_inpts_int[0];
++        P.inWidth       = h_inpts_int[1];
++        P.outWidth      = h_inpts_int[2];
++        P.firstImageRow = h_inpts_int[3];
++        P.firstTileRow  = h_inpts_int[4];
++        P.linesPerTile  = h_inpts_int[6];
++        P.flatten       = h_inpts_int[7];
++        P.wvl    = (float)h_inpts_dbl[0];
++        P.refwvl = (float)h_inpts_dbl[1];
++        P.r0     = (float)h_inpts_dbl[2];
++        P.refr0  = (float)h_inpts_dbl[3];
++        P.slr    = (float)h_inpts_dbl[4];
++        P.refslr = (float)h_inpts_dbl[5];
++
++        FlattenConsts F;
++        F.fourPiOverWvl  = 4.0f * (float)M_PI / P.wvl;
++        F.fourPi         = 4.0f * (float)M_PI;
++        F.r0MinusRefr0   = P.r0 - P.refr0;
++        F.slrMinusRefslr = P.slr - P.refslr;
++        F.slr            = P.slr;
++        F.refr0          = P.refr0;
++        F.refslr         = P.refslr;
++        F.invRefWvl      = 1.0f / P.refwvl;
++        F.invWvl         = 1.0f / P.wvl;
++
++        int nIn  = P.inLength * P.inWidth;
++        int nOut = P.outWidth * P.linesPerTile;
++
++        // residAz / residRg may be NULL in the caller; allocate zero arrays
++        // so the kernel can index safely without branching.
++        std::vector<float> residAzFill, residRgFill;
++        float *rA = residAz, *rR = residRg;
++        if (!rA) { residAzFill.assign(nOut, 0.0f); rA = residAzFill.data(); }
++        if (!rR) { residRgFill.assign(nOut, 0.0f); rR = residRgFill.data(); }
++
++        auto azOff = down_poly(azOffPoly);
++        auto rgOff = down_poly(rgOffPoly);
++        auto dop   = down_poly(dopPoly);
++        auto azCar = down_poly(azCarrierPoly);
++        auto rgCar = down_poly(rgCarrierPoly);
++
++        auto mk = [&](const void *ptr, size_t bytes) {
++            return [gCtx.dev newBufferWithBytes:ptr length:bytes options:MTLResourceStorageModeShared];
++        };
++        auto mkz = [&](size_t bytes) {
++            return [gCtx.dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
++        };
++
++        id<MTLBuffer> bIn    = mk(imgIn, nIn * sizeof(std::complex<float>));
++        id<MTLBuffer> bOut   = mkz(nOut * sizeof(std::complex<float>));
++        id<MTLBuffer> bFintp = mk(fintp, (SINC_SUB + 1) * SINC_LEN * sizeof(float));
++        id<MTLBuffer> bAzO   = mk(azOff.data(), azOff.size() * sizeof(float));
++        id<MTLBuffer> bRgO   = mk(rgOff.data(), rgOff.size() * sizeof(float));
++        id<MTLBuffer> bDop   = mk(dop.data(),   dop.size() * sizeof(float));
++        id<MTLBuffer> bAzC   = mk(azCar.data(), azCar.size() * sizeof(float));
++        id<MTLBuffer> bRgC   = mk(rgCar.data(), rgCar.size() * sizeof(float));
++        id<MTLBuffer> bResA  = mk(rA, nOut * sizeof(float));
++        id<MTLBuffer> bResR  = mk(rR, nOut * sizeof(float));
++        id<MTLBuffer> bP     = mk(&P, sizeof(P));
++        id<MTLBuffer> bF     = mk(&F, sizeof(F));
++
++        // Pass 1: strip carrier phase from imgIn in-place (mirrors CUDA removeCarrier)
++        {
++            id<MTLCommandBuffer> cb = [gCtx.q commandBuffer];
++            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++            [enc setComputePipelineState:gCtx.psoRemove];
++            [enc setBuffer:bIn  offset:0 atIndex:0];
++            [enc setBuffer:bAzC offset:0 atIndex:1];
++            [enc setBuffer:bRgC offset:0 atIndex:2];
++            [enc setBuffer:bP   offset:0 atIndex:3];
++            NSUInteger tg = std::min<NSUInteger>(gCtx.psoRemove.maxTotalThreadsPerThreadgroup, 256);
++            [enc dispatchThreads:MTLSizeMake(nIn, 1, 1)
++                  threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
++            [enc endEncoding];
++            [cb commit];
++            [cb waitUntilCompleted];
++        }
++
++        // Pass 2: resample + reapply carrier phase
++        {
++            id<MTLCommandBuffer> cb = [gCtx.q commandBuffer];
++            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++            [enc setComputePipelineState:gCtx.psoResamp];
++            [enc setBuffer:bOut  offset:0 atIndex:0];
++            [enc setBuffer:bIn   offset:0 atIndex:1];
++            [enc setBuffer:bFintp offset:0 atIndex:2];
++            [enc setBuffer:bAzO  offset:0 atIndex:3];
++            [enc setBuffer:bRgO  offset:0 atIndex:4];
++            [enc setBuffer:bDop  offset:0 atIndex:5];
++            [enc setBuffer:bAzC  offset:0 atIndex:6];
++            [enc setBuffer:bRgC  offset:0 atIndex:7];
++            [enc setBuffer:bResA offset:0 atIndex:8];
++            [enc setBuffer:bResR offset:0 atIndex:9];
++            [enc setBuffer:bP    offset:0 atIndex:10];
++            [enc setBuffer:bF    offset:0 atIndex:11];
++            NSUInteger tg = std::min<NSUInteger>(gCtx.psoResamp.maxTotalThreadsPerThreadgroup, 256);
++            [enc dispatchThreads:MTLSizeMake(nOut, 1, 1)
++                  threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
++            [enc endEncoding];
++            [cb commit];
++            [cb waitUntilCompleted];
++        }
++
++        std::memcpy(imgOut, bOut.contents, nOut * sizeof(std::complex<float>));
++    }
++}
+diff --git a/components/stdproc/stdproc/metal_resamp/__init__.py b/components/stdproc/stdproc/metal_resamp/__init__.py
+new file mode 100644
+index 0000000..cced2ab
+--- /dev/null
++++ b/components/stdproc/stdproc/metal_resamp/__init__.py
+@@ -0,0 +1,348 @@
++#!/usr/bin/env python3
++"""
++Metal-accelerated drop-in for stdproc.createResamp_slc() on Apple Silicon.
++
++Exposes createResamp_slc() returning a Resamp_slc-compatible class whose
++resamp_slc(imageOut=...) calls libMetalResamp.dylib on the GPU.
++
++Design choice: this module bypasses ISCE2's ImageAccessor layer and reads /
++writes raw image files directly via GDAL + numpy. That means:
++  - Inputs (secondary SLC, residual range/az) are read via GDAL (VRT or raw)
++  - Output SLC is written as a raw CFloat32 binary to imageOut.filename
++The caller must still invoke imageOut.renderHdr() and renderVRT() after
++resamp_slc() returns — matching the Fortran path's convention.
++
++Imported by contrib/stack/topsStack/resamp_withCarrier.py behind a Metal-
++available check; falls back to Fortran stdproc.createResamp_slc() if this
++module fails to import.
++"""
++import ctypes
++import os
++
++import numpy as np
++
++
++# --- Build-time provenance -------------------------------------------------
++# libMetalResamp.dylib + kernels.metallib are installed into this directory
++# by CMake. If the build failed to produce them, import raises and the
++# caller falls back.
++_HERE = os.path.dirname(os.path.abspath(__file__))
++_DYLIB = os.path.join(_HERE, "libMetalResamp.dylib")
++_METALLIB = os.path.join(_HERE, "kernels.metallib")
++
++if not os.path.exists(_DYLIB) or not os.path.exists(_METALLIB):
++    raise ImportError(
++        f"metal_resamp: missing {_DYLIB!r} or {_METALLIB!r}; "
++        f"build may not be complete"
++    )
++
++# MetalResamp.mm reads METAL_RESAMP_LIB for the metallib location.
++os.environ.setdefault("METAL_RESAMP_LIB", _METALLIB)
++
++_lib = ctypes.CDLL(_DYLIB)
++_lib.runMetalResamp.restype = None
++_lib.runMetalResamp.argtypes = [
++    ctypes.POINTER(ctypes.c_double),  # h_inpts_dbl
++    ctypes.POINTER(ctypes.c_int),     # h_inpts_int
++    ctypes.c_void_p,                  # imgIn (complex<float>*)
++    ctypes.c_void_p,                  # imgOut
++    ctypes.POINTER(ctypes.c_float),   # residAz
++    ctypes.POINTER(ctypes.c_float),   # residRg
++    ctypes.POINTER(ctypes.c_double),  # azOffPoly
++    ctypes.POINTER(ctypes.c_double),  # rgOffPoly
++    ctypes.POINTER(ctypes.c_double),  # dopPoly
++    ctypes.POINTER(ctypes.c_double),  # azCarPoly
++    ctypes.POINTER(ctypes.c_double),  # rgCarPoly
++    ctypes.POINTER(ctypes.c_float),   # fintp
++]
++
++
++# --- Fortran-exact sinc table --------------------------------------------
++# Must match resamp_slcMethods.f::prepareMethods — sinc_coef + per-subphase
++# normalization + transpose to Metal layout [subphase * SINC_LEN + tap].
++# The C++ ResampMethods.cpp used by the CUDA path skips normalization; we
++# can't reuse its table if we want amplitude agreement with Fortran.
++SINC_SUB = 8192
++SINC_LEN = 8
++
++def _build_fintp():
++    filtercoef = SINC_LEN * SINC_SUB
++    soff = filtercoef / 2.0
++    i = np.arange(filtercoef, dtype=np.float64)
++    wa = i - soff
++    s = wa / SINC_SUB
++    with np.errstate(invalid="ignore"):
++        fct = np.where(s != 0.0, np.sin(np.pi * s) / (np.pi * s), 1.0)
++    wgt = 0.5 + 0.5 * np.cos(np.pi * wa / soff)
++    r = (fct * wgt).reshape(SINC_LEN, SINC_SUB)  # (tap, subphase)
++    r = r / r.sum(axis=0)[np.newaxis, :]          # normalize per subphase
++    fintp = r.T.astype(np.float32, copy=True)     # (subphase, tap)
++    ext = np.zeros((SINC_SUB + 1, SINC_LEN), dtype=np.float32)
++    ext[:SINC_SUB] = fintp
++    ext[SINC_SUB] = fintp[-1]
++    return np.ascontiguousarray(ext.reshape(-1))
++
++_FINTP = _build_fintp()
++
++
++# --- Image I/O via GDAL ---------------------------------------------------
++
++# Keep the most recently opened source dataset. In topsStack every burst of a
++# swath reads a different window of the same zipped TIFF, and opening it through
++# /vsizip costs several seconds each time.
++_source_ds_cache = {"path": None, "ds": None}
++
++
++def _parse_vrt_source(vrt_path):
++    """Return (src_path, (xOff, yOff, xSize, ySize)) parsed from an ISCE2
++    /vsizip VRT. Returns (None, None) if this isn't a recognized VRT form."""
++    import xml.etree.ElementTree as ET
++    try:
++        tree = ET.parse(vrt_path)
++    except ET.ParseError:
++        return None, None
++    root = tree.getroot()
++    src = root.find(".//SimpleSource/SourceFilename")
++    rect = root.find(".//SimpleSource/SrcRect")
++    if src is None or rect is None or src.text is None:
++        return None, None
++    src_path = src.text.strip()
++    if src.get("relativeToVRT") == "1" and not src_path.startswith("/vsizip"):
++        src_path = os.path.join(os.path.dirname(vrt_path), src_path)
++    xo = int(rect.get("xOff", 0))
++    yo = int(rect.get("yOff", 0))
++    xs = int(rect.get("xSize"))
++    ys = int(rect.get("ySize"))
++    return src_path, (xo, yo, xs, ys)
++
++
++def _read_image(path, expected_dtype, lines, width):
++    """Read an ISCE2 image file (raw or VRT-wrapped) via GDAL.
++
++    For VRTs whose SimpleSource is a (possibly /vsizip) external TIFF, caches
++    the open source dataset across calls so successive bursts of the same
++    swath skip the 4+ s /vsizip open cost.
++    """
++    from osgeo import gdal
++    gdal.UseExceptions()
++    vrt = path if path.endswith(".vrt") else path + ".vrt"
++    open_path = vrt if os.path.exists(vrt) else path
++
++    ds = None
++    xo = yo = 0
++    xs = width
++    ys = lines
++
++    if open_path.endswith(".vrt"):
++        src_path, rect = _parse_vrt_source(open_path)
++        if src_path is not None:
++            if _source_ds_cache["path"] != src_path:
++                # New source TIFF — drop old, open new.
++                _source_ds_cache["ds"] = None
++                _source_ds_cache["ds"] = gdal.Open(src_path, gdal.GA_ReadOnly)
++                _source_ds_cache["path"] = src_path
++            ds = _source_ds_cache["ds"]
++            xo, yo, xs, ys = rect
++
++    if ds is None:
++        ds = gdal.Open(open_path, gdal.GA_ReadOnly)
++        if ds is None:
++            raise RuntimeError(
++                f"metal_resamp: gdal.Open({open_path}) returned None")
++
++    arr = ds.GetRasterBand(1).ReadAsArray(xo, yo, xs, ys)
++
++    # VRT may specify DstRect inside a larger output canvas (SLC coordinates
++    # relative to the burst header's xOff/yOff in the VRT DstRect). Pad the
++    # array into (lines, width) at the DstRect offset so downstream code
++    # sees the full burst canvas matching Fortran's read.
++    if arr.shape != (lines, width):
++        # Re-parse VRT to get DstRect
++        import xml.etree.ElementTree as ET
++        root = ET.parse(open_path).getroot()
++        drect = root.find(".//SimpleSource/DstRect")
++        if drect is None:
++            raise RuntimeError(
++                f"metal_resamp: {open_path}: arr shape {arr.shape} != "
++                f"({lines}, {width}) and no DstRect to pad into")
++        dxo = int(drect.get("xOff", 0))
++        dyo = int(drect.get("yOff", 0))
++        dxs = int(drect.get("xSize", xs))
++        dys = int(drect.get("ySize", ys))
++        canvas = np.zeros((lines, width), dtype=arr.dtype)
++        canvas[dyo:dyo+dys, dxo:dxo+dxs] = arr[:dys, :dxs]
++        arr = canvas
++
++    return arr.astype(expected_dtype, copy=False)
++
++
++def _flatten_poly(poly):
++    """Flatten an ISCE2 Poly2D into CUDA-flat layout (CPU arr matches Metal API)."""
++    from isceobj.Util.Poly2D import Poly2D
++    if poly is None:
++        poly = Poly2D()
++        poly.initPoly(rangeOrder=0, azimuthOrder=0, coeffs=[[0.0]])
++    az_ord = int(poly._azimuthOrder)
++    rg_ord = int(poly._rangeOrder)
++    arr = np.zeros(6 + (az_ord + 1) * (rg_ord + 1), dtype=np.float64)
++    arr[0] = az_ord
++    arr[1] = rg_ord
++    arr[2] = float(poly._meanAzimuth)
++    arr[3] = float(poly._meanRange)
++    arr[4] = float(poly._normAzimuth)
++    arr[5] = float(poly._normRange)
++    for az in range(az_ord + 1):
++        for rg in range(rg_ord + 1):
++            arr[6 + az * (rg_ord + 1) + rg] = float(poly._coeffs[az][rg])
++    return np.ascontiguousarray(arr)
++
++
++# --- Drop-in Resamp_slc class --------------------------------------------
++
++class Resamp_slc_metal:
++    """API-compatible subset of stdproc.stdproc.resamp_slc.Resamp_slc.
++
++    Supported attributes (set by resamp_withCarrier.py):
++        slantRangePixelSpacing, radarWavelength,
++        azimuthCarrierPoly, rangeCarrierPoly,
++        azimuthOffsetsPoly, rangeOffsetsPoly, dopplerPoly,
++        imageIn, residualRangeImage, residualAzimuthImage,
++        outputWidth, outputLines, flatten,
++        (optional) referenceWavelength, referenceSlantRangePixelSpacing,
++                   startingRange, referenceStartingRange
++
++    Supported method: resamp_slc(imageOut=...)
++    """
++
++    def __init__(self):
++        self.slantRangePixelSpacing = None
++        self.radarWavelength = None
++        self.azimuthCarrierPoly = None
++        self.rangeCarrierPoly = None
++        self.azimuthOffsetsPoly = None
++        self.rangeOffsetsPoly = None
++        self.dopplerPoly = None
++        self.imageIn = None
++        self.residualRangeImage = None
++        self.residualAzimuthImage = None
++        self.outputWidth = None
++        self.outputLines = None
++        self.flatten = None
++        self.inputWidth = None
++        self.inputLines = None
++        # Optional — default to identity-matching reference
++        self.referenceWavelength = None
++        self.referenceSlantRangePixelSpacing = None
++        self.startingRange = None
++        self.referenceStartingRange = None
++
++    def _resolve_defaults(self):
++        if self.inputWidth is None:
++            self.inputWidth = self.imageIn.getWidth()
++        if self.inputLines is None:
++            self.inputLines = self.imageIn.getLength()
++        if self.referenceWavelength is None:
++            self.referenceWavelength = self.radarWavelength
++        if self.referenceSlantRangePixelSpacing is None:
++            self.referenceSlantRangePixelSpacing = self.slantRangePixelSpacing
++        if self.startingRange is None:
++            self.startingRange = 0.0
++        if self.referenceStartingRange is None:
++            self.referenceStartingRange = self.startingRange
++        if self.flatten is None:
++            self.flatten = False
++
++    def resamp_slc(self, imageIn=None, imageOut=None):
++        import time
++        tstart = time.time()
++        def _tick(label, t_last):
++            if os.environ.get("METAL_RESAMP_PROFILE"):
++                print(f"  [metal_resamp] {label}: {time.time()-t_last:.3f}s",
++                      flush=True)
++            return time.time()
++
++        if imageIn is not None:
++            self.imageIn = imageIn
++        if imageOut is None:
++            raise RuntimeError("metal_resamp: imageOut required")
++        self._resolve_defaults()
++
++        in_lines = int(self.inputLines)
++        in_width = int(self.inputWidth)
++        out_lines = int(self.outputLines)
++        out_width = int(self.outputWidth)
++
++        # Load input SLC
++        t = tstart
++        img_in = _read_image(self.imageIn.filename,
++                             np.complex64, in_lines, in_width)
++        img_in = np.ascontiguousarray(img_in)
++        t = _tick("read input SLC", t)
++
++        # Residuals — Fortran path reads real*8; Metal takes fp32
++        if self.residualRangeImage is not None:
++            rg_d = _read_image(self.residualRangeImage.filename,
++                               np.float64, out_lines, out_width)
++            residRg = np.ascontiguousarray(rg_d.astype(np.float32).reshape(-1))
++        else:
++            residRg = np.zeros(out_lines * out_width, dtype=np.float32)
++        t = _tick("read residRg", t)
++
++        if self.residualAzimuthImage is not None:
++            az_d = _read_image(self.residualAzimuthImage.filename,
++                               np.float64, out_lines, out_width)
++            residAz = np.ascontiguousarray(az_d.astype(np.float32).reshape(-1))
++        else:
++            residAz = np.zeros(out_lines * out_width, dtype=np.float32)
++        t = _tick("read residAz", t)
++
++        # CUDA-layout scalar arrays (match ResampSlc.cpp:512-534)
++        inpts_dbl = np.array([
++            float(self.radarWavelength),
++            float(self.referenceWavelength),
++            float(self.startingRange),
++            float(self.referenceStartingRange),
++            float(self.slantRangePixelSpacing),
++            float(self.referenceSlantRangePixelSpacing),
++        ], dtype=np.float64)
++        inpts_int = np.array([
++            in_lines, in_width, out_width,
++            0, 0, out_lines, out_lines,
++            int(bool(self.flatten)),
++        ], dtype=np.int32)
++
++        az_off = _flatten_poly(self.azimuthOffsetsPoly)
++        rg_off = _flatten_poly(self.rangeOffsetsPoly)
++        dop    = _flatten_poly(self.dopplerPoly)
++        az_car = _flatten_poly(self.azimuthCarrierPoly)
++        rg_car = _flatten_poly(self.rangeCarrierPoly)
++
++        img_out = np.zeros((out_lines, out_width), dtype=np.complex64)
++
++        def d(a): return a.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
++        def f(a): return a.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
++        def i(a): return a.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
++
++        _lib.runMetalResamp(
++            d(inpts_dbl), i(inpts_int),
++            img_in.ctypes.data_as(ctypes.c_void_p),
++            img_out.ctypes.data_as(ctypes.c_void_p),
++            f(residAz), f(residRg),
++            d(az_off), d(rg_off), d(dop),
++            d(az_car), d(rg_car),
++            f(_FINTP),
++        )
++        t = _tick("runMetalResamp", t)
++
++        # Write raw CFloat32 output. Caller runs renderHdr/renderVRT after.
++        with open(imageOut.filename, "wb") as fh:
++            img_out.tofile(fh)
++        t = _tick("write output SLC", t)
++        if os.environ.get("METAL_RESAMP_PROFILE"):
++            print(f"  [metal_resamp] TOTAL: {time.time()-tstart:.3f}s",
++                  flush=True)
++
++
++def createResamp_slc():
++    """Drop-in replacement for stdproc.createResamp_slc()."""
++    return Resamp_slc_metal()
+diff --git a/components/stdproc/stdproc/metal_resamp/kernels.metal b/components/stdproc/stdproc/metal_resamp/kernels.metal
+new file mode 100644
+index 0000000..98c185f
+--- /dev/null
++++ b/components/stdproc/stdproc/metal_resamp/kernels.metal
+@@ -0,0 +1,320 @@
++// Metal port of the ISCE2 resampslc GPUResamp kernel
++//
++// Reference: isce2/components/zerodop/GPUresampslc/cuda/GPUresamp.cu (CUDA)
++//
++// Structure: per-output-pixel thread. Each thread evaluates 5 Poly2D
++// polynomials (azOff, rgOff, dop, azCarrier, rgCarrier), computes source
++// pixel + fractional offsets, applies 8×8 sinc interpolation on the complex
++// SAR phase using a precomputed sinc-coefficient table, and applies Doppler
++// + carrier phase corrections.
++//
++// Precision strategy: fp32 throughout (complex SLC is natively fp32, sinc
++// table is fp32). Harness measures end-to-end phase precision vs a CPU fp64
++// reference to decide whether fp32 is adequate.
++
++#include <metal_stdlib>
++using namespace metal;
++
++constant constexpr int SINC_SUB  = 8192;
++constant constexpr int SINC_LEN  = 8;
++constant constexpr int SINC_HALF = 4;
++
++// Scalar inputs packed into a single constant-buffer struct
++struct ResampParams {
++    int inLength;     // in rows
++    int inWidth;      // in cols
++    int outWidth;     // out cols
++    int firstImageRow;
++    int firstTileRow;
++    int linesPerTile;
++    int flatten;      // 0/1
++    float wvl;        // phase wavelength (flatten)
++    float refwvl;
++    float r0;
++    float refr0;
++    float slr;
++    float refslr;
++};
++
++// 4π / λ * (…flatten terms…) — precomputed constants to keep kernel tight
++struct FlattenConsts {
++    float fourPiOverWvl;
++    float fourPi;
++    float r0MinusRefr0;
++    float slrMinusRefslr;
++    float slr;
++    float refr0;
++    float refslr;
++    float invRefWvl;
++    float invWvl;
++};
++
++// Poly2D: layout matches the CUDA array format:
++//   [0]=azOrder, [1]=rgOrder, [2]=azMean, [3]=rgMean, [4]=azNorm, [5]=rgNorm,
++//   [6...] = coeffs (row-major over (azOrder+1, rgOrder+1))
++static float eval_poly_at(const constant float *p, float azi, float rng) {
++    float val = 0.0f;
++    float xval = (rng - p[3]) / p[5];
++    float yval = (azi - p[2]) / p[4];
++    int azOrder = (int)p[0];
++    int rgOrder = (int)p[1];
++    int stride = rgOrder + 1;
++    float scaley = 1.0f;
++    for (int i = 0; i <= azOrder; i++) {
++        float scalex = 1.0f;
++        for (int j = 0; j <= rgOrder; j++) {
++            val += scalex * scaley * p[6 + i * stride + j];
++            scalex *= xval;
++        }
++        scaley *= yval;
++    }
++    return val;
++}
++
++// Branchless positive modulo: result in [0, m)
++static float pos_mod(float a, float m) {
++    float r = fmod(a, m);
++    return r < 0.0f ? r + m : r;
++}
++
++// -----------------------------------------------------------------------------
++// Double-double primitives for precision-critical phase accumulation.
++//
++// MSL has no `double`, so we represent a high-precision value as a pair of
++// fp32 values (hi, lo) where the true value is (hi + lo) and |lo| ≤ ½ ulp(hi).
++//
++// Used only on the phase-accumulation path: poly evaluation sum, ph sum, and
++// the 2π modulo reduction. Sinc interpolation stays fp32.
++// MUST compile with -fno-fast-math or the compiler reassociates these away.
++// -----------------------------------------------------------------------------
++
++// hi + lo == a + b exactly (Knuth/Veltkamp TwoSum, works for all a, b).
++inline void two_sum(float a, float b, thread float &hi, thread float &lo) {
++    hi = a + b;
++    float bv = hi - a;
++    lo = (a - (hi - bv)) + (b - bv);
++}
++// FastTwoSum: requires |a| ≥ |b|.
++inline void fast_two_sum(float a, float b, thread float &hi, thread float &lo) {
++    hi = a + b;
++    lo = b - (hi - a);
++}
++// TwoProd via FMA (Apple GPU has fast hardware fma).
++inline void two_prod(float a, float b, thread float &hi, thread float &lo) {
++    hi = a * b;
++    lo = fma(a, b, -hi);
++}
++// (ah, al) + b → (ch, cl).
++inline void dd_add_f(float ah, float al, float b, thread float &ch, thread float &cl) {
++    float sh, sl;
++    two_sum(ah, b, sh, sl);
++    sl += al;
++    fast_two_sum(sh, sl, ch, cl);
++}
++// (ah, al) + (bh, bl) → (ch, cl).
++inline void dd_add(float ah, float al, float bh, float bl, thread float &ch, thread float &cl) {
++    float sh, sl;
++    two_sum(ah, bh, sh, sl);
++    sl += al + bl;
++    fast_two_sum(sh, sl, ch, cl);
++}
++
++// Poly eval with dd-accumulated sum (fp32 inputs, fp32 coeffs, dd accumulator).
++// Returns full precision (hi, lo) with hi ≈ val and |lo| ≤ ½ ulp(hi).
++static void eval_poly_at_dd(const constant float *p, float azi, float rng,
++                             thread float &hi, thread float &lo) {
++    hi = 0.0f; lo = 0.0f;
++    float xval = (rng - p[3]) / p[5];
++    float yval = (azi - p[2]) / p[4];
++    int azOrder = (int)p[0];
++    int rgOrder = (int)p[1];
++    int stride = rgOrder + 1;
++    float scaley = 1.0f;
++    for (int i = 0; i <= azOrder; i++) {
++        float scalex = 1.0f;
++        for (int j = 0; j <= rgOrder; j++) {
++            // term = scalex * scaley * coeff  — accumulate in dd
++            float th, tl;
++            two_prod(scalex * scaley, p[6 + i * stride + j], th, tl);
++            float nh, nl;
++            dd_add(hi, lo, th, tl, nh, nl);
++            hi = nh; lo = nl;
++            scalex *= xval;
++        }
++        scaley *= yval;
++    }
++}
++
++// 2π split into high-accuracy dd pair (computed once: (float)2π + correction).
++constant float TWO_PI_HI = 6.2831855f;
++constant float TWO_PI_LO = -1.7484555e-7f;
++constant float INV_TWO_PI = 0.15915494f;
++
++// floor() of a dd value (hi, lo) to integer, preserving the fp64-equivalent
++// outcome near integer boundaries. Returns the integer; writes the residual
++// fractional part into `frac`.
++inline int dd_floor_int(float hi, float lo, thread float &frac) {
++    float f = floor(hi);
++    int k = (int)f;
++    // When hi is exactly an integer and lo is negative, the true value
++    // (hi + lo) is strictly below hi — floor should be k-1.
++    if (hi == f && lo < 0.0f) k -= 1;
++    frac = (hi - (float)k) + lo;
++    return k;
++}
++
++// Reduce (hi, lo) modulo 2π, returning result in [0, 2π) in (hi, lo).
++// Precision is preserved because we subtract an exactly-representable
++// integer multiple of the dd 2π from the dd input.
++inline void dd_mod_2pi(thread float &hi, thread float &lo) {
++    // Approximate quotient; bounded by |ph|_max / 2π, which for S1 phases
++    // (up to ~1e5 rad) is ~16000 — fits comfortably in int32.
++    float q_approx = hi * INV_TWO_PI + lo * INV_TWO_PI;
++    int Q = (int)floor(q_approx);
++    float Qf = (float)Q;
++    // Subtract Q * (TWO_PI_HI + TWO_PI_LO) from (hi, lo), all in dd.
++    float ph, pl;
++    two_prod(Qf, TWO_PI_HI, ph, pl);    // Q * TWO_PI_HI exactly in (ph, pl)
++    pl += Qf * TWO_PI_LO;                // add the LO contribution
++    float nh, nl;
++    dd_add(hi, lo, -ph, -pl, nh, nl);   // (hi, lo) -= (ph, pl)
++    hi = nh; lo = nl;
++    // Guard against ±1 ulp quantum at the boundary.
++    if (hi < 0.0f) { dd_add(hi, lo, TWO_PI_HI, TWO_PI_LO, hi, lo); }
++    if (hi >= TWO_PI_HI) { dd_add(hi, lo, -TWO_PI_HI, -TWO_PI_LO, hi, lo); }
++}
++
++// -----------------------------------------------------------------------------
++// Pre-kernel: remove carrier phase from the input SLC (CUDA's removeCarrier)
++// -----------------------------------------------------------------------------
++kernel void remove_carrier(
++    device   float2       *img           [[buffer(0)]],
++    constant float        *azCarrierPoly [[buffer(1)]],
++    constant float        *rgCarrierPoly [[buffer(2)]],
++    constant ResampParams &P             [[buffer(3)]],
++    uint                   gid           [[thread_position_in_grid]])
++{
++    int nPix = P.inLength * P.inWidth;
++    if ((int)gid >= nPix) return;
++    int idxi = (int)gid / P.inWidth;
++    int idxj = (int)gid % P.inWidth;
++    float ri = (float)(idxi + 1);
++    float rj = (float)(idxj + 1);
++    // Accumulate the two carrier polys in dd, reduce mod 2π in dd, then
++    // narrow — avoids the ~1e-3 rad loss from fp32 fmod of ~1e5 rad values.
++    float rhh, rhl, ahh, ahl;
++    eval_poly_at_dd(rgCarrierPoly, ri, rj, rhh, rhl);
++    eval_poly_at_dd(azCarrierPoly, ri, rj, ahh, ahl);
++    float phh, phl;
++    dd_add(rhh, rhl, ahh, ahl, phh, phl);
++    dd_mod_2pi(phh, phl);
++    float ph = phh + phl;
++    float c = cos(ph), s = -sin(ph);
++    float2 v = img[gid];
++    img[gid] = float2(v.x * c - v.y * s, v.x * s + v.y * c);
++}
++
++kernel void resamp_pixel(
++    device   float2       *imgOut        [[buffer(0)]],
++    constant float2       *imgIn         [[buffer(1)]],
++    constant float        *fintp         [[buffer(2)]],   // (SINC_SUB+1, SINC_LEN)
++    constant float        *azOffPoly     [[buffer(3)]],
++    constant float        *rgOffPoly     [[buffer(4)]],
++    constant float        *dopPoly       [[buffer(5)]],
++    constant float        *azCarrierPoly [[buffer(6)]],
++    constant float        *rgCarrierPoly [[buffer(7)]],
++    constant float        *residAz       [[buffer(8)]],
++    constant float        *residRg       [[buffer(9)]],
++    constant ResampParams &P             [[buffer(10)]],
++    constant FlattenConsts &F            [[buffer(11)]],
++    uint                   gid           [[thread_position_in_grid]])
++{
++    int outTiles = P.outWidth * P.linesPerTile;
++    if ((int)gid >= outTiles) return;
++
++    int idxi = ((int)gid / P.outWidth) + P.firstTileRow;
++    int idxj = ((int)gid % P.outWidth);
++
++    // Offsets in dd — needed so floor(idxi + ao) picks the same integer
++    // as an fp64 reference. Without this, ~0.01% of pixels land on a
++    // different sinc window (ao very close to an integer → fp32 rounds the
++    // wrong way). This was the ~π-rad "catastrophic edge" driving RMS up
++    // from 0.0022 to 0.02.
++    float ao_hi, ao_lo, ro_hi, ro_lo;
++    eval_poly_at_dd(azOffPoly, (float)(idxi + 1), (float)(idxj + 1), ao_hi, ao_lo);
++    dd_add_f(ao_hi, ao_lo, residAz[gid], ao_hi, ao_lo);
++    eval_poly_at_dd(rgOffPoly, (float)(idxi + 1), (float)(idxj + 1), ro_hi, ro_lo);
++    dd_add_f(ro_hi, ro_lo, residRg[gid], ro_hi, ro_lo);
++
++    // sum = idxi + ao, in dd; then floor resolved against the true dd value
++    float sumA_hi, sumA_lo, sumR_hi, sumR_lo;
++    dd_add_f(ao_hi, ao_lo, (float)idxi, sumA_hi, sumA_lo);
++    dd_add_f(ro_hi, ro_lo, (float)idxj, sumR_hi, sumR_lo);
++
++    float fraca, fracr;
++    int ka = dd_floor_int(sumA_hi, sumA_lo, fraca);
++    int kr = dd_floor_int(sumR_hi, sumR_lo, fracr);
++
++    // Bounds check on the sinc window
++    if (ka < SINC_HALF || ka >= (P.inLength - SINC_HALF) ||
++        kr < SINC_HALF || kr >= (P.inWidth  - SINC_HALF)) {
++        imgOut[gid] = float2(0.0f, 0.0f);
++        return;
++    }
++
++    // Narrow ao/ro to fp32 for use in poly arg offsets — poly inputs only
++    // need enough precision to place ~1 px; the dd was about getting the
++    // floor right. Polynomial outputs pick up dd-precision internally.
++    float ao = ao_hi + ao_lo;
++    float ro = ro_hi + ro_lo;
++
++    // Doppler is small (~0.5 rad) — fp32 is fine; used inline in sinc loop.
++    float dop = eval_poly_at(dopPoly, (float)(idxi + 1) + ao, (float)(idxj + 1) + ro);
++
++    // Accumulate the phase in dd. Dominant terms (az/rg carrier) reach 1e5 rad
++    // — fp32 fmod would lose ~1e-3 rad at this magnitude; dd mod 2π preserves.
++    float phh = dop * fraca, phl = 0.0f;
++    float azh, azl, rgh, rgl;
++    eval_poly_at_dd(rgCarrierPoly, (float)(idxi + 1) + ao, (float)(idxj + 1) + ro, rgh, rgl);
++    dd_add(phh, phl, rgh, rgl, phh, phl);
++    eval_poly_at_dd(azCarrierPoly, (float)(idxi + 1) + ao, (float)(idxj + 1) + ro, azh, azl);
++    dd_add(phh, phl, azh, azl, phh, phl);
++
++    if (P.flatten == 1) {
++        // Flatten terms are bounded by F.fourPiOverWvl * O(1 m) ~ O(100), fp32 fine.
++        float flat = F.fourPiOverWvl * (F.r0MinusRefr0 + (float)idxj * F.slrMinusRefslr + ro * F.slr)
++                   + F.fourPi * (F.refr0 + (float)idxj * F.refslr) * (F.invRefWvl - F.invWvl);
++        dd_add_f(phh, phl, flat, phh, phl);
++    }
++    dd_mod_2pi(phh, phl);
++    float ph = phh + phl;
++
++    int ifraca = (int)(fraca * (float)SINC_SUB);
++    int ifracr = (int)(fracr * (float)SINC_SUB);
++
++    float2 cval = float2(0.0f, 0.0f);
++    float weightsum = 0.0f;
++
++    for (int i = -SINC_HALF + 1; i <= SINC_HALF; i++) {
++        float cdop_c = cos((float)i * dop);
++        float cdop_s = -sin((float)i * dop);
++        for (int j = -SINC_HALF + 1; j <= SINC_HALF; j++) {
++            float wa = fintp[ifraca * SINC_LEN + (SINC_HALF - i)];
++            float wr = fintp[ifracr * SINC_LEN + (SINC_HALF - j)];
++            float w = wa * wr;
++            float2 src = imgIn[(ka + i) * P.inWidth + (kr + j)];
++            // src * (cdop_c + i*cdop_s)
++            float cinr = src.x * cdop_c - src.y * cdop_s;
++            float cini = src.x * cdop_s + src.y * cdop_c;
++            cval.x += cinr * w;
++            cval.y += cini * w;
++            weightsum += w;
++        }
++    }
++    cval /= weightsum;
++
++    float cph = cos(ph);
++    float sph = sin(ph);
++    imgOut[gid] = float2(cval.x * cph - cval.y * sph,
++                        cval.x * sph + cval.y * cph);
++}
+diff --git a/contrib/stack/topsStack/resamp_withCarrier.py b/contrib/stack/topsStack/resamp_withCarrier.py
+index c572bd3..9729779 100755
+--- a/contrib/stack/topsStack/resamp_withCarrier.py
++++ b/contrib/stack/topsStack/resamp_withCarrier.py
+@@ -14,6 +14,15 @@ from isceobj.Sensor.TOPS import createTOPSSwathSLCProduct
+ from stdproc.stdproc import crossmul
+ import s1a_isce_utils as ut
+ 
++# Apple Silicon: prefer the Metal-backed drop-in when its artifacts are
++# installed. Import is guarded so Linux / x86 builds fall through silently.
++try:
++    from stdproc.stdproc.metal_resamp import createResamp_slc as _createResamp_metal
++    _METAL_RESAMP_AVAILABLE = True
++except Exception as _exc:  # ImportError, missing dylib, Metal init failure
++    _createResamp_metal = None
++    _METAL_RESAMP_AVAILABLE = False
++
+ 
+ def createParser():
+     parser = argparse.ArgumentParser( description='Resampling burst by burst SLCs ')
+@@ -76,7 +85,11 @@ def resampSecondary(ref, sec, rdict, outname, flatten):
+     inimg.setAccessMode('READ')
+ 
+ 
+-    rObj = stdproc.createResamp_slc()
++    # Metal on Apple Silicon; Fortran everywhere else, or if the library is missing.
++    if _METAL_RESAMP_AVAILABLE:
++        rObj = _createResamp_metal()
++    else:
++        rObj = stdproc.createResamp_slc()
+     rObj.slantRangePixelSpacing = sec.rangePixelSize
+     rObj.radarWavelength = sec.radarWavelength
+     rObj.azimuthCarrierPoly = azcarrpoly

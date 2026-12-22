@@ -1,0 +1,94 @@
+diff --git a/mintpy/dem_error.py b/mintpy/dem_error.py
+index d415f53..d731fa6 100644
+--- a/mintpy/dem_error.py
++++ b/mintpy/dem_error.py
+@@ -387,36 +387,59 @@ def correct_dem_error_patch(G_defo, ts_file, geom_file=None, box=None,
+         ts_res[:, mask] = ts_res_i
+ 
+     else:
+-        print('estimating DEM error pixel-wisely ...')
+-        prog_bar = ptime.progressBar(maxValue=num_pixel2inv)
+-        for i in range(num_pixel2inv):
+-            idx = idx_pixel2inv[i]
+-
+-            # compose design matrix
+-            if pbase.shape[1] == 1:
+-                pbase_i = pbase
+-            else:
+-                pbase_i = pbase[:, idx].reshape(-1, 1)
+-
+-            G_geom = pbase_i / (range_dist[idx] * sin_inc_angle[idx])
+-            G = np.hstack((G_geom, G_defo))
+-
+-            # run
+-            delta_z_i, ts_cor_i, ts_res_i = estimate_dem_error(
+-                ts0=ts_data[:, idx],
+-                G0=G,
+-                tbase=tbase,
+-                date_flag=date_flag,
+-                phase_velocity=phase_velocity,
+-            )
+-
+-            # assemble
+-            delta_z[idx] = np.asarray(delta_z_i).reshape(-1).item()
+-            ts_cor[:, idx] = ts_cor_i.flatten()
+-            ts_res[:, idx] = ts_res_i.flatten()
+-
+-            prog_bar.update(i+1, every=2000, suffix=f'{i+1}/{num_pixel2inv}')
+-        prog_bar.close()
++        # Opt-in Numba fast path via env var MINTPY_WLS_KERNEL=numba (same
++        # flag governs both invert_network and correct_topography). Falls
++        # back to scipy if unavailable or for the phase_velocity branch.
++        _use_numba = (
++            os.environ.get('MINTPY_WLS_KERNEL', '').lower() == 'numba'
++            and not phase_velocity
++        )
++        if _use_numba:
++            try:
++                from mintpy._dem_err_numba import run_dem_err_numba
++                print('estimating DEM error pixel-wisely (Numba kernel, parallel) ...')
++                _mask = np.zeros(num_pixel, dtype=np.bool_)
++                _mask[idx_pixel2inv] = True
++                run_dem_err_numba(
++                    ts_data, pbase, range_dist, sin_inc_angle,
++                    G_defo, date_flag, _mask,
++                    out_delta_z=delta_z, out_ts_cor=ts_cor, out_ts_res=ts_res,
++                )
++            except Exception as _e:
++                print(f'Numba kernel failed ({_e!r}); falling back to scipy pixel loop.')
++                _use_numba = False
++
++        if not _use_numba:
++            print('estimating DEM error pixel-wisely ...')
++            prog_bar = ptime.progressBar(maxValue=num_pixel2inv)
++            for i in range(num_pixel2inv):
++                idx = idx_pixel2inv[i]
++
++                # compose design matrix
++                if pbase.shape[1] == 1:
++                    pbase_i = pbase
++                else:
++                    pbase_i = pbase[:, idx].reshape(-1, 1)
++
++                G_geom = pbase_i / (range_dist[idx] * sin_inc_angle[idx])
++                G = np.hstack((G_geom, G_defo))
++
++                # run
++                delta_z_i, ts_cor_i, ts_res_i = estimate_dem_error(
++                    ts0=ts_data[:, idx],
++                    G0=G,
++                    tbase=tbase,
++                    date_flag=date_flag,
++                    phase_velocity=phase_velocity,
++                )
++
++                # assemble
++                delta_z[idx] = np.asarray(delta_z_i).reshape(-1).item()
++                ts_cor[:, idx] = ts_cor_i.flatten()
++                ts_res[:, idx] = ts_res_i.flatten()
++
++                prog_bar.update(i+1, every=2000, suffix=f'{i+1}/{num_pixel2inv}')
++            prog_bar.close()
+     del ts_data, pbase
+ 
+     ## 3. prepare output

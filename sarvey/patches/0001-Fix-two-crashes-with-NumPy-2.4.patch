@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: blake365 <68243611+blake365@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:30:50 -0500
+Subject: [PATCH 1/3] Fix two crashes with NumPy 2.4
+
+One-element arrays no longer convert to Python scalars implicitly.
+---
+ sarvey/unwrapping.py | 2 +-
+ sarvey/utils.py      | 3 ++-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/sarvey/unwrapping.py b/sarvey/unwrapping.py
+index 499c1e5..91ab3f8 100644
+--- a/sarvey/unwrapping.py
++++ b/sarvey/unwrapping.py
+@@ -682,7 +682,7 @@ def removeBadArcsIteratively(*,
+ 
+     graph = nx.Graph()
+     for idx, arc in enumerate(net_obj.arcs):
+-        graph.add_edge(arc[0], arc[1], weight=1-net_obj.gamma[idx])
++        graph.add_edge(arc[0], arc[1], weight=(1 - net_obj.gamma[idx]).item())
+ 
+     mst = nx.minimum_spanning_tree(graph, algorithm="kruskal")
+     mst_edges = set(mst.edges)
+diff --git a/sarvey/utils.py b/sarvey/utils.py
+index b594399..13a7a18 100644
+--- a/sarvey/utils.py
++++ b/sarvey/utils.py
+@@ -394,7 +394,8 @@ def estimateParameters(*, obj: Union[Points, Network], estimate_ref_atmo: bool =
+         obv_vec = obj.phase[p, :]
+         a[:, 0] = 4 * np.pi / obj.wavelength * pbase / (obj.slant_range[p] * np.sin(obj.loc_inc[p]))  # demerr
+ 
+-        x_hat, omega[p] = np.linalg.lstsq(a, obv_vec, rcond=None)[0:2]
++        x_hat, res = np.linalg.lstsq(a, obv_vec, rcond=None)[0:2]
++        omega[p] = res.item() if res.size else 0.0
+         demerr[p] = x_hat[0]
+         vel[p] = x_hat[1]
+         if estimate_ref_atmo:

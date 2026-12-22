@@ -1,0 +1,119 @@
+diff --git a/mintpy/unwrap_error_bridging.py b/mintpy/unwrap_error_bridging.py
+index acfc499..7ea8b97 100644
+--- a/mintpy/unwrap_error_bridging.py
++++ b/mintpy/unwrap_error_bridging.py
+@@ -15,6 +15,14 @@ from mintpy.objects import ifgramStack
+ from mintpy.objects.conncomp import connectComponent
+ from mintpy.utils import ptime, readfile, utils as ut, writefile
+ 
++
++def _bridge_one_ifg(cc, unw, atr, cc_min_area, radius, ramp_type):
++    """Worker for parallel bridging. Must be top-level so it pickles."""
++    cc_obj = connectComponent(conncomp=cc, metadata=atr)
++    cc_obj.label(min_area=cc_min_area)
++    cc_obj.find_mst_bridge()
++    return cc_obj.unwrap_conn_comp(unw, radius=radius, ramp_type=ramp_type)
++
+ # key configuration parameter name
+ key_prefix = 'mintpy.unwrapError.'
+ config_keys = [
+@@ -134,33 +142,72 @@ def run_unwrap_error_bridging(ifgram_file, water_mask_file, ramp_type=None, radi
+                 print(f'create /{dsNameOut} of np.float32 in size of {shape_out}')
+ 
+             # correct unwrap error ifgram by ifgram
+-            prog_bar = ptime.progressBar(maxValue=num_ifgram)
+-            for i in range(num_ifgram):
+-                # read unwrapPhase
+-                date12 = date12_list[i]
+-                unw = np.squeeze(f[dsNameIn][i, :, :])
+-
+-                # skip dropped interferograms
+-                if date12 not in date12_list_kept:
+-                    ds[i, :, :] = unw
+-
+-                else:
+-                    # read connectComponent
+-                    cc = np.squeeze(f[ccName][i, :, :])
+-                    if water_mask is not None:
+-                        cc[water_mask == 0] = 0
+-
+-                    # bridging
+-                    cc_obj = connectComponent(conncomp=cc, metadata=atr)
+-                    cc_obj.label(min_area=cc_min_area)
+-                    cc_obj.find_mst_bridge()
+-                    unw_cor = cc_obj.unwrap_conn_comp(unw, radius=radius, ramp_type=ramp_type)
+-
+-                    # write to hdf5 file
+-                    ds[i, :, :] = unw_cor
+-
+-                prog_bar.update(i+1, suffix=date12)
+-            prog_bar.close()
++            # MINTPY_WLS_KERNEL=numba also runs this step in parallel: each
++            # interferogram is independent.
++            _parallel = os.environ.get('MINTPY_WLS_KERNEL', '').lower() == 'numba'
++            n_workers = int(os.environ.get('MINTPY_BRIDGING_WORKERS', '6'))
++
++            if _parallel and num_ifgram >= 4:
++                print(f'bridging in parallel (ProcessPoolExecutor, {n_workers} workers) ...')
++                # Read all cc + unw arrays up front so workers just get numpy
++                # payloads; keeps each worker self-contained and avoids
++                # concurrent h5py handles on the same file.
++                kept = set(date12_list_kept)
++                tasks = {}
++                for i in range(num_ifgram):
++                    if date12_list[i] in kept:
++                        cc_i = np.squeeze(f[ccName][i, :, :])
++                        if water_mask is not None:
++                            cc_i[water_mask == 0] = 0
++                        tasks[i] = (cc_i, np.squeeze(f[dsNameIn][i, :, :]))
++                    else:
++                        # still need unw to write through unchanged
++                        ds[i, :, :] = np.squeeze(f[dsNameIn][i, :, :])
++
++                from concurrent.futures import ProcessPoolExecutor, as_completed
++                prog_bar = ptime.progressBar(maxValue=len(tasks))
++                done = 0
++                with ProcessPoolExecutor(max_workers=n_workers) as pool:
++                    futures = {
++                        pool.submit(_bridge_one_ifg, cc_i, unw_i, atr,
++                                    cc_min_area, radius, ramp_type): i
++                        for i, (cc_i, unw_i) in tasks.items()
++                    }
++                    for fut in as_completed(futures):
++                        i = futures[fut]
++                        ds[i, :, :] = fut.result()
++                        done += 1
++                        prog_bar.update(done, suffix=date12_list[i])
++                prog_bar.close()
++
++            else:
++                prog_bar = ptime.progressBar(maxValue=num_ifgram)
++                for i in range(num_ifgram):
++                    # read unwrapPhase
++                    date12 = date12_list[i]
++                    unw = np.squeeze(f[dsNameIn][i, :, :])
++
++                    # skip dropped interferograms
++                    if date12 not in date12_list_kept:
++                        ds[i, :, :] = unw
++
++                    else:
++                        # read connectComponent
++                        cc = np.squeeze(f[ccName][i, :, :])
++                        if water_mask is not None:
++                            cc[water_mask == 0] = 0
++
++                        # bridging
++                        cc_obj = connectComponent(conncomp=cc, metadata=atr)
++                        cc_obj.label(min_area=cc_min_area)
++                        cc_obj.find_mst_bridge()
++                        unw_cor = cc_obj.unwrap_conn_comp(unw, radius=radius, ramp_type=ramp_type)
++
++                        # write to hdf5 file
++                        ds[i, :, :] = unw_cor
++
++                    prog_bar.update(i+1, suffix=date12)
++                prog_bar.close()
+             ds.attrs['MODIFICATION_TIME'] = str(time.time())
+         print(f'close {ifgram_file} file.')
+ 

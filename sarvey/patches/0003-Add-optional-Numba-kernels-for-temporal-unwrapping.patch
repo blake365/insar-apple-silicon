@@ -1,0 +1,425 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: blake365 <68243611+blake365@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:30:50 -0500
+Subject: [PATCH 3/3] Add optional Numba kernels for temporal unwrapping
+
+Enable with SARVEY_KERNEL=numba. The final optimizer step is replaced by a finer grid search around the best sample.
+---
+ sarvey/_numba_kernels.py    | 211 ++++++++++++++++++++++++++++++++++++
+ sarvey/densification.py     |  35 +++++-
+ sarvey/unwrapping.py        |  29 +++++
+ tests/test_numba_kernels.py |  59 ++++++++++
+ 4 files changed, 328 insertions(+), 6 deletions(-)
+ create mode 100644 sarvey/_numba_kernels.py
+ create mode 100644 tests/test_numba_kernels.py
+
+diff --git a/sarvey/_numba_kernels.py b/sarvey/_numba_kernels.py
+new file mode 100644
+index 0000000..1cf82bf
+--- /dev/null
++++ b/sarvey/_numba_kernels.py
+@@ -0,0 +1,211 @@
++"""Numba-accelerated temporal-unwrap kernels for SARvey steps 1 & 4.
++
++Opt-in via ``SARVEY_KERNEL=numba``. Replaces the per-arc / per-P2 Python loop
++around ``oneDimSearchTemporalCoherence`` with a fused ``@njit(parallel=True)``
++kernel. The scipy L-BFGS-B polish is replaced by deterministic finer-grid
++refinement around the alternating-search minimum.
++"""
++import numpy as np
++from numba import njit, prange
++
++# fastmath=True without nnan and ninf, so NaN phase stays NaN.
++SAFE_FASTMATH = {"reassoc", "nsz", "arcp", "contract", "afn"}
++
++
++@njit(cache=True, fastmath=SAFE_FASTMATH, inline='always')
++def _search_1d(obs, dm_var, dm_fix, fix_val, lo, hi, num_samples):
++    """Search 1D parameter maximizing temporal coherence.
++
++    residual[j] = obs[j] - dm_fix[j] * fix_val - dm_var[j] * candidate
++    """
++    n = obs.shape[0]
++    best_gamma = -1.0
++    best_val = lo
++    step = (hi - lo) / (num_samples - 1) if num_samples > 1 else 0.0
++    for k in range(num_samples):
++        val = lo + k * step
++        real_sum = 0.0
++        imag_sum = 0.0
++        for j in range(n):
++            r = obs[j] - dm_fix[j] * fix_val - dm_var[j] * val
++            real_sum += np.cos(r)
++            imag_sum += np.sin(r)
++        g = np.sqrt(real_sum * real_sum + imag_sum * imag_sum) / n
++        if g > best_gamma:
++            best_gamma = g
++            best_val = val
++    return best_val, best_gamma
++
++
++@njit(cache=True, fastmath=SAFE_FASTMATH, inline='always')
++def _search_1d_2d(obs2d, dm_var, dm_fix, fix_val, lo, hi, num_samples):
++    """2-D observation variant (densification path).
++
++    obs2d: (n_near, n_ifgs) — residuals combined across all nearest-p1 arcs.
++    """
++    n_near = obs2d.shape[0]
++    n_ifgs = obs2d.shape[1]
++    total = n_near * n_ifgs
++    best_gamma = -1.0
++    best_val = lo
++    step = (hi - lo) / (num_samples - 1) if num_samples > 1 else 0.0
++    for k in range(num_samples):
++        val = lo + k * step
++        real_sum = 0.0
++        imag_sum = 0.0
++        for a in range(n_near):
++            for j in range(n_ifgs):
++                r = obs2d[a, j] - dm_fix[j] * fix_val - dm_var[j] * val
++                real_sum += np.cos(r)
++                imag_sum += np.sin(r)
++        g = np.sqrt(real_sum * real_sum + imag_sum * imag_sum) / total
++        if g > best_gamma:
++            best_gamma = g
++            best_val = val
++    return best_val, best_gamma
++
++
++@njit(cache=True, fastmath=SAFE_FASTMATH, inline='always')
++def _final_gamma_1d(obs, dm0, dm1, demerr, vel):
++    n = obs.shape[0]
++    real_sum = 0.0
++    imag_sum = 0.0
++    for j in range(n):
++        r = obs[j] - dm0[j] * demerr - dm1[j] * vel
++        real_sum += np.cos(r)
++        imag_sum += np.sin(r)
++    return np.sqrt(real_sum * real_sum + imag_sum * imag_sum) / n
++
++
++@njit(cache=True, fastmath=SAFE_FASTMATH, inline='always')
++def _final_gamma_2d(obs2d, dm0, dm1, demerr, vel):
++    n_near = obs2d.shape[0]
++    n_ifgs = obs2d.shape[1]
++    total = n_near * n_ifgs
++    real_sum = 0.0
++    imag_sum = 0.0
++    for a in range(n_near):
++        for j in range(n_ifgs):
++            r = obs2d[a, j] - dm0[j] * demerr - dm1[j] * vel
++            real_sum += np.cos(r)
++            imag_sum += np.sin(r)
++    return np.sqrt(real_sum * real_sum + imag_sum * imag_sum) / total
++
++
++@njit(cache=True, fastmath=SAFE_FASTMATH, inline='always')
++def _solve_single(obs, dm0, dm1, demerr_bound, velocity_bound, num_samples,
++                  refine_iters, refine_samples):
++    """Alternating 1-D grid search + refinement for one (arc | P2).
++
++    Matches the vanilla ``oneDimSearchTemporalCoherence`` logic: initial demerr
++    search (vel=0), initial vel search (demerr=0), then alternation ordered by
++    which initial fit was better. Polish = ``refine_iters`` passes of finer
++    11-sample 1-D search centered on the current estimate, step halving each
++    pass. Deterministic, bit-stable across runs.
++    """
++    demerr, gamma_d = _search_1d(obs, dm0, dm1, 0.0, -demerr_bound, demerr_bound, num_samples)
++    vel, gamma_v = _search_1d(obs, dm1, dm0, 0.0, -velocity_bound, velocity_bound, num_samples)
++
++    if gamma_v > gamma_d:
++        demerr, _ = _search_1d(obs, dm0, dm1, vel, -demerr_bound, demerr_bound, num_samples)
++        vel, _ = _search_1d(obs, dm1, dm0, demerr, -velocity_bound, velocity_bound, num_samples)
++    else:
++        vel, _ = _search_1d(obs, dm1, dm0, demerr, -velocity_bound, velocity_bound, num_samples)
++        demerr, _ = _search_1d(obs, dm0, dm1, vel, -demerr_bound, demerr_bound, num_samples)
++
++    step_d = (2.0 * demerr_bound) / (num_samples - 1) if num_samples > 1 else 0.0
++    step_v = (2.0 * velocity_bound) / (num_samples - 1) if num_samples > 1 else 0.0
++    half = (refine_samples - 1) / 2.0
++    for _ in range(refine_iters):
++        step_d *= 0.5
++        step_v *= 0.5
++        d_lo = demerr - step_d * half
++        d_hi = demerr + step_d * half
++        demerr, _ = _search_1d(obs, dm0, dm1, vel, d_lo, d_hi, refine_samples)
++        v_lo = vel - step_v * half
++        v_hi = vel + step_v * half
++        vel, _ = _search_1d(obs, dm1, dm0, demerr, v_lo, v_hi, refine_samples)
++
++    gamma = _final_gamma_1d(obs, dm0, dm1, demerr, vel)
++    return demerr, vel, gamma
++
++
++@njit(cache=True, fastmath=SAFE_FASTMATH, inline='always')
++def _solve_single_2d(obs2d, dm0, dm1, demerr_bound, velocity_bound, num_samples,
++                     refine_iters, refine_samples):
++    """Densification variant: obs2d is (n_near, n_ifgs)."""
++    demerr, gamma_d = _search_1d_2d(obs2d, dm0, dm1, 0.0, -demerr_bound, demerr_bound, num_samples)
++    vel, gamma_v = _search_1d_2d(obs2d, dm1, dm0, 0.0, -velocity_bound, velocity_bound, num_samples)
++
++    if gamma_v > gamma_d:
++        demerr, _ = _search_1d_2d(obs2d, dm0, dm1, vel, -demerr_bound, demerr_bound, num_samples)
++        vel, _ = _search_1d_2d(obs2d, dm1, dm0, demerr, -velocity_bound, velocity_bound, num_samples)
++    else:
++        vel, _ = _search_1d_2d(obs2d, dm1, dm0, demerr, -velocity_bound, velocity_bound, num_samples)
++        demerr, _ = _search_1d_2d(obs2d, dm0, dm1, vel, -demerr_bound, demerr_bound, num_samples)
++
++    step_d = (2.0 * demerr_bound) / (num_samples - 1) if num_samples > 1 else 0.0
++    step_v = (2.0 * velocity_bound) / (num_samples - 1) if num_samples > 1 else 0.0
++    half = (refine_samples - 1) / 2.0
++    for _ in range(refine_iters):
++        step_d *= 0.5
++        step_v *= 0.5
++        d_lo = demerr - step_d * half
++        d_hi = demerr + step_d * half
++        demerr, _ = _search_1d_2d(obs2d, dm0, dm1, vel, d_lo, d_hi, refine_samples)
++        v_lo = vel - step_v * half
++        v_hi = vel + step_v * half
++        vel, _ = _search_1d_2d(obs2d, dm1, dm0, demerr, v_lo, v_hi, refine_samples)
++
++    gamma = _final_gamma_2d(obs2d, dm0, dm1, demerr, vel)
++    return demerr, vel, gamma
++
++
++@njit(cache=True, fastmath=SAFE_FASTMATH, parallel=True)
++def batch_step1(phase, slant_range, loc_inc, pbase_ifg, tbase_ifg,
++                wavelength, demerr_bound, velocity_bound, num_samples,
++                refine_iters, refine_samples):
++    """Fused per-arc temporal unwrap (step 1 consistency check).
++
++    Parameters mirror ``launchAmbiguityFunctionSearch``: each arc gets its own
++    design matrix built from slant_range / loc_inc, then alternates grid search
++    with refinement.
++    """
++    num_arcs = phase.shape[0]
++    num_ifgs = pbase_ifg.shape[0]
++    demerr_out = np.zeros(num_arcs, dtype=np.float32)
++    vel_out = np.zeros(num_arcs, dtype=np.float32)
++    gamma_out = np.zeros(num_arcs, dtype=np.float32)
++    factor = 4.0 * np.pi / wavelength
++
++    for k in prange(num_arcs):
++        dm0 = np.empty(num_ifgs, dtype=np.float64)
++        dm1 = np.empty(num_ifgs, dtype=np.float64)
++        denom = slant_range[k] * np.sin(loc_inc[k])
++        for j in range(num_ifgs):
++            dm0[j] = factor * pbase_ifg[j] / denom
++            dm1[j] = factor * tbase_ifg[j]
++        obs = phase[k].astype(np.float64)
++        d, v, g = _solve_single(obs, dm0, dm1, demerr_bound, velocity_bound,
++                                num_samples, refine_iters, refine_samples)
++        demerr_out[k] = d
++        vel_out[k] = v
++        gamma_out[k] = g
++
++    return demerr_out, vel_out, gamma_out
++
++
++@njit(cache=True, fastmath=SAFE_FASTMATH)
++def solve_densify_single(arc_phase_p1, dm0, dm1, demerr_bound, velocity_bound,
++                         num_samples, refine_iters, refine_samples):
++    """Per-P2 temporal unwrap for step 4 densification.
++
++    ``arc_phase_p1`` is the (n_nearest, n_ifgs) array of double-differenced
++    phase residuals vs. the nearest P1 neighbors, already computed in Python
++    (depends on scipy KDTree which is not JIT-able).
++    """
++    obs = arc_phase_p1.astype(np.float64)
++    dm0_64 = dm0.astype(np.float64)
++    dm1_64 = dm1.astype(np.float64)
++    return _solve_single_2d(obs, dm0_64, dm1_64, demerr_bound, velocity_bound,
++                            num_samples, refine_iters, refine_samples)
+diff --git a/sarvey/densification.py b/sarvey/densification.py
+index 1294a68..0f866b6 100644
+--- a/sarvey/densification.py
++++ b/sarvey/densification.py
+@@ -28,6 +28,7 @@
+ # with this program. If not, see <https://www.gnu.org/licenses/>.
+ 
+ """Densification module for SARvey."""
++import os
+ import time
+ import multiprocessing
+ import numpy as np
+@@ -40,6 +41,10 @@ from sarvey.unwrapping import oneDimSearchTemporalCoherence
+ from sarvey.objects import Points
+ import sarvey.utils as ut
+ 
++_SARVEY_NUMBA = os.environ.get("SARVEY_KERNEL", "").lower() == "numba"
++_NUMBA_REFINE_ITERS = int(os.environ.get("SARVEY_NUMBA_REFINE_ITERS", "4"))
++_NUMBA_REFINE_SAMPLES = int(os.environ.get("SARVEY_NUMBA_REFINE_SAMPLES", "11"))
++
+ 
+ def densificationInitializer(tree_p1: KDTree, point2_obj: Points, demod_phase1: np.ndarray):
+     """DensificationInitializer.
+@@ -117,6 +122,12 @@ def launchDensifyNetworkConsistencyCheck(args: tuple):
+ 
+     factor = 4 * np.pi / global_point2_obj.wavelength
+ 
++    if _SARVEY_NUMBA:
++        from sarvey._numba_kernels import solve_densify_single
++        solver = solve_densify_single
++    else:
++        solver = None
++
+     for idx in range(num_points):
+         p2 = idx_range[idx]
+         # nearest points in p1
+@@ -134,12 +145,24 @@ def launchDensifyNetworkConsistencyCheck(args: tuple):
+                             / (global_point2_obj.slant_range[p2] * np.sin(global_point2_obj.loc_inc[p2])))
+         design_mat[:, 1] = factor * global_point2_obj.ifg_net_obj.tbase_ifg
+ 
+-        demerr_p2[idx], vel_p2[idx], gamma_p2[idx] = oneDimSearchTemporalCoherence(
+-            demerr_range=demerr_range,
+-            vel_range=vel_range,
+-            obs_phase=arc_phase_p1,
+-            design_mat=design_mat
+-        )
++        if solver is not None:
++            demerr_p2[idx], vel_p2[idx], gamma_p2[idx] = solver(
++                np.ascontiguousarray(arc_phase_p1, dtype=np.float32),
++                np.ascontiguousarray(design_mat[:, 0], dtype=np.float32),
++                np.ascontiguousarray(design_mat[:, 1], dtype=np.float32),
++                float(demerr_bound),
++                float(velocity_bound),
++                int(num_samples),
++                _NUMBA_REFINE_ITERS,
++                _NUMBA_REFINE_SAMPLES,
++            )
++        else:
++            demerr_p2[idx], vel_p2[idx], gamma_p2[idx] = oneDimSearchTemporalCoherence(
++                demerr_range=demerr_range,
++                vel_range=vel_range,
++                obs_phase=arc_phase_p1,
++                design_mat=design_mat
++            )
+ 
+         prog_bar.update(counter + 1, every=200,
+                         suffix='{}/{} points'.format(counter + 1, num_points))
+diff --git a/sarvey/unwrapping.py b/sarvey/unwrapping.py
+index a7f5887..87bbe99 100644
+--- a/sarvey/unwrapping.py
++++ b/sarvey/unwrapping.py
+@@ -29,6 +29,7 @@
+ 
+ """Unwrapping module for SARvey."""
+ import multiprocessing
++import os
+ import time
+ import networkx as nx
+ import numpy as np
+@@ -45,6 +46,10 @@ import sarvey.utils as ut
+ from sarvey.ifg_network import IfgNetwork
+ from sarvey.objects import Network, NetworkParameter
+ 
++_SARVEY_NUMBA = os.environ.get("SARVEY_KERNEL", "").lower() == "numba"
++_NUMBA_REFINE_ITERS = int(os.environ.get("SARVEY_NUMBA_REFINE_ITERS", "4"))
++_NUMBA_REFINE_SAMPLES = int(os.environ.get("SARVEY_NUMBA_REFINE_SAMPLES", "11"))
++
+ 
+ def objFuncTemporalCoherence(x, *args):
+     """Compute temporal coherence from parameters and phase. To be used as objective function for optimization.
+@@ -272,6 +277,26 @@ def launchAmbiguityFunctionSearch(parameters: tuple):
+     (arc_idx_range, num_arcs, phase, slant_range, loc_inc, ifg_net_obj, wavelength, velocity_bound, demerr_bound,
+      num_samples) = parameters
+ 
++    if _SARVEY_NUMBA:
++        from sarvey._numba_kernels import batch_step1
++        demerr_1d, vel_1d, gamma_1d = batch_step1(
++            np.ascontiguousarray(phase, dtype=np.float32),
++            np.ascontiguousarray(slant_range, dtype=np.float32),
++            np.ascontiguousarray(loc_inc, dtype=np.float32),
++            np.ascontiguousarray(ifg_net_obj.pbase_ifg, dtype=np.float32),
++            np.ascontiguousarray(ifg_net_obj.tbase_ifg, dtype=np.float32),
++            float(wavelength),
++            float(demerr_bound),
++            float(velocity_bound),
++            int(num_samples),
++            _NUMBA_REFINE_ITERS,
++            _NUMBA_REFINE_SAMPLES,
++        )
++        return (arc_idx_range,
++                demerr_1d.reshape(-1, 1),
++                vel_1d.reshape(-1, 1),
++                gamma_1d.reshape(-1, 1))
++
+     demerr = np.zeros((num_arcs, 1), dtype=np.float32)
+     vel = np.zeros((num_arcs, 1), dtype=np.float32)
+     gamma = np.zeros((num_arcs, 1), dtype=np.float32)
+@@ -338,6 +363,10 @@ def temporalUnwrapping(*, ifg_net_obj: IfgNetwork, net_obj: Network, wavelength:
+ 
+     start_time = time.time()
+ 
++    if _SARVEY_NUMBA and num_cores != 1:
++        logger.info(msg="SARVEY_KERNEL=numba: forcing num_cores=1 (Numba prange handles parallelism).")
++        num_cores = 1
++
+     if num_cores == 1:
+         args = (
+             np.arange(net_obj.num_arcs), net_obj.num_arcs, net_obj.phase,
+diff --git a/tests/test_numba_kernels.py b/tests/test_numba_kernels.py
+new file mode 100644
+index 0000000..b934c63
+--- /dev/null
++++ b/tests/test_numba_kernels.py
+@@ -0,0 +1,59 @@
++"""Compare the Numba kernels with oneDimSearchTemporalCoherence on synthetic arcs."""
++import time
++
++import numpy as np
++
++from sarvey._numba_kernels import batch_step1
++from sarvey.unwrapping import oneDimSearchTemporalCoherence
++
++WAVELENGTH = 0.055465763
++DEMERR_BOUND, VELOCITY_BOUND, SAMPLES = 100.0, 0.1, 100
++
++
++def make_arcs(num_arcs, num_ifgs=24, noise=0.05, seed=0):
++    """Return noisy wrapped phase and its geometry for arcs with random parameters."""
++    rng = np.random.default_rng(seed)
++    pbase, tbase = rng.uniform(-120, 120, num_ifgs), rng.uniform(0.1, 3.0, num_ifgs)
++    slant_range, loc_inc = rng.uniform(8e5, 9e5, num_arcs), np.deg2rad(rng.uniform(30, 45, num_arcs))
++    demerr, vel = rng.uniform(-80, 80, num_arcs), rng.uniform(-0.08, 0.08, num_arcs)
++    factor = 4 * np.pi / WAVELENGTH
++    phase = factor * (np.outer(demerr / (slant_range * np.sin(loc_inc)), pbase) + np.outer(vel, tbase))
++    phase = np.angle(np.exp(1j * (phase + rng.normal(0, noise, phase.shape))))
++    return [a.astype(np.float32) for a in (phase, slant_range, loc_inc, pbase, tbase)]
++
++
++def run_numba(arcs):
++    """Run the batch kernel."""
++    return batch_step1(*arcs, WAVELENGTH, DEMERR_BOUND, VELOCITY_BOUND, SAMPLES, 4, 11)
++
++
++def run_reference(arcs):
++    """Run SARvey's own search, one arc at a time."""
++    phase, slant_range, loc_inc, pbase, tbase = arcs
++    factor = 4 * np.pi / WAVELENGTH
++    return np.array([oneDimSearchTemporalCoherence(
++        demerr_range=np.linspace(-DEMERR_BOUND, DEMERR_BOUND, SAMPLES),
++        vel_range=np.linspace(-VELOCITY_BOUND, VELOCITY_BOUND, SAMPLES),
++        obs_phase=phase[k],
++        design_mat=np.stack([factor * pbase / (slant_range[k] * np.sin(loc_inc[k])), factor * tbase], 1),
++    ) for k in range(phase.shape[0])]).T
++
++
++def test_matches_reference():
++    """Wherever the reference finds a good fit, the kernel finds one at least as good."""
++    arcs = make_arcs(300)
++    _, _, gamma = run_numba(arcs)
++    _, _, ref_gamma = run_reference(arcs)
++    good = ref_gamma > 0.8
++    assert good.sum() > 100
++    assert np.mean(gamma[good] > ref_gamma[good] - 0.01) > 0.98
++
++
++if __name__ == "__main__":
++    arcs = make_arcs(20000)
++    run_numba([a[:4] if a.shape[0] == 20000 else a for a in arcs])
++    t0 = time.perf_counter(); g = run_numba(arcs)[2]; t1 = time.perf_counter(); r = run_reference(arcs)[2]
++    t2 = time.perf_counter()
++    d = np.abs(g - r)
++    print(f"20,000 arcs: reference {t2 - t1:.1f} s (one core), numba {t1 - t0:.2f} s (all cores)")
++    print(f"temporal coherence within 0.01 for {np.mean(d < 0.01):.1%}; kernel lower by >0.01 for {np.mean(r - g > 0.01):.1%}")

@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: blake365 <68243611+blake365@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:23:33 -0500
+Subject: [PATCH 6/8] geo2rdr: start each pixel from the previous line's
+ solution
+
+Neighbouring lines differ by about one azimuth interval, so Newton needs fewer iterations than when starting from the scene centre.
+---
+ components/zerodop/geo2rdr/src/geo2rdr.f90 | 63 ++++++++++++++++++----
+ 1 file changed, 54 insertions(+), 9 deletions(-)
+
+diff --git a/components/zerodop/geo2rdr/src/geo2rdr.f90 b/components/zerodop/geo2rdr/src/geo2rdr.f90
+index 48bb351..920cbea 100644
+--- a/components/zerodop/geo2rdr/src/geo2rdr.f90
++++ b/components/zerodop/geo2rdr/src/geo2rdr.f90
+@@ -26,6 +26,14 @@ subroutine geo2rdr(latAcc,lonAcc,hgtAcc,azAcc,rgAcc,azoffAcc,rgoffAcc)
+   real*8, dimension(:),allocatable :: azoff
+   real*4, dimension(:),allocatable :: distance
+ 
++  !! Warm-start buffers: save per-pixel converged (tline, satx, satv) from
++  !! the previous output row so the next row can skip 1-3 Newton iters.
++  !! Consecutive DEM rows differ by sub-pixel azimuth time, so the prior
++  !! line's answer is usually within 10-50 ns of truth.
++  real*8, dimension(:),allocatable :: tline_prev
++  real*8, dimension(:,:),allocatable :: satx_prev
++  real*8, dimension(:,:),allocatable :: satv_prev
++
+   !!!!Image limits
+   real*8 tstart, tend, tline, tprev
+   real*8 rngstart, rngend, rngpix
+@@ -146,6 +154,9 @@ subroutine geo2rdr(latAcc,lonAcc,hgtAcc,azAcc,rgAcc,azoffAcc,rgoffAcc)
+   allocate(rgoff(demwidth))
+   allocate(azoff(demwidth))
+   allocate(distance(demwidth))
++  allocate(tline_prev(demwidth))
++  allocate(satx_prev(3, demwidth))
++  allocate(satv_prev(3, demwidth))
+ 
+ !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+   !! PROCESSING STEPS
+@@ -208,7 +219,21 @@ subroutine geo2rdr(latAcc,lonAcc,hgtAcc,azAcc,rgAcc,azoffAcc,rgoffAcc)
+   endif
+ 
+   print *, "geo2rdr on ",ith,' threads...'
+- 
++
++  !! Seed warm-start buffers: every pixel begins line 1 at the scene center
++  !! (identical to the legacy cold-start behavior). Each successful pixel
++  !! thereafter overwrites its own entry — no OMP race since writes are
++  !! per-pixel-index.
++  do pixel = 1, demwidth
++      tline_prev(pixel) = tmid
++      satx_prev(1,pixel) = xyz_mid(1)
++      satx_prev(2,pixel) = xyz_mid(2)
++      satx_prev(3,pixel) = xyz_mid(3)
++      satv_prev(1,pixel) = vel_mid(1)
++      satv_prev(2,pixel) = vel_mid(2)
++      satv_prev(3,pixel) = vel_mid(3)
++  enddo
++
+   numOutsideImage = 0
+ 
+ !!  open(31, file='fndistance',access='direct',recl=4*demwidth,form='unformatted')
+@@ -239,9 +264,10 @@ subroutine geo2rdr(latAcc,lonAcc,hgtAcc,azAcc,rgAcc,azoffAcc,rgoffAcc)
+      !$OMP shared(line,elp,ilrl,tstart,tmid,rngstart,rngmid) &
+      !$OMP shared(xyz_mid,vel_mid,acc_mid,fdvsrng,fddotvsrng) &
+      !$OMP shared(lat,lon,dem,dtaz,dmrg,deg2rad,bistatic,sol) &
+-     !$OMP shared(numOutsideImage,wvl,orbit,conv,distance) 
+-     do pixel = 1,demwidth 
+-       
++     !$OMP shared(numOutsideImage,wvl,orbit,conv,distance) &
++     !$OMP shared(tline_prev,satx_prev,satv_prev)
++     do pixel = 1,demwidth
++
+         llh(1) = lat(pixel) * deg2rad
+         llh(2) = lon(pixel) * deg2rad
+         llh(3) = dem(pixel)
+@@ -250,10 +276,14 @@ subroutine geo2rdr(latAcc,lonAcc,hgtAcc,azAcc,rgAcc,azoffAcc,rgoffAcc)
+         call latlon(elp,xyz,llh,i_type)
+ 
+ 
+-        !!!!Actual iterations
+-        tline = tmid
+-        satx = xyz_mid
+-        satv = vel_mid
++        !!!!Warm-start from previous line's converged values (or tmid on line 1)
++        tline = tline_prev(pixel)
++        satx(1) = satx_prev(1,pixel)
++        satx(2) = satx_prev(2,pixel)
++        satx(3) = satx_prev(3,pixel)
++        satv(1) = satv_prev(1,pixel)
++        satv(2) = satv_prev(2,pixel)
++        satv(3) = satv_prev(3,pixel)
+         sata = acc_mid
+ 
+         do k=1,51
+@@ -268,7 +298,10 @@ subroutine geo2rdr(latAcc,lonAcc,hgtAcc,azAcc,rgAcc,azoffAcc,rgoffAcc)
+ 
+             fn = dopfact - fdop * rngpix
+ 
+-            c1 = (0.0d0 * dot(sata,dr) - dot(satv,satv))
++            !! sata term is 0.0d0 * dot(sata,dr) — identically zero and the
++            !! corresponding computeAcceleration_f call inside the loop is
++            !! commented out below. Drop the wasted dot product.
++            c1 = -dot(satv,satv)
+             c2 = (fdop/rngpix + fdopder)
+ 
+             fnprime = c1 + c2*dopfact
+@@ -375,6 +408,17 @@ subroutine geo2rdr(latAcc,lonAcc,hgtAcc,azAcc,rgAcc,azoffAcc,rgoffAcc)
+         azoff(pixel) = ((tline - tstart)/dtaz) - 1.0d0*(line-1)
+         distance(pixel) = tline - tprev
+ 
++        !!! Save converged state for next line's warm start. Skipped on the
++        !!! goto-100 paths (bounds failures) so a failed pixel keeps the last
++        !!! known good seed instead of propagating a stale/out-of-range tline.
++        tline_prev(pixel) = tline
++        satx_prev(1,pixel) = satx(1)
++        satx_prev(2,pixel) = satx(2)
++        satx_prev(3,pixel) = satx(3)
++        satv_prev(1,pixel) = satv(1)
++        satv_prev(2,pixel) = satv(2)
++        satv_prev(3,pixel) = satv(3)
++
+ 100        continue
+ 
+ 
+@@ -416,6 +460,7 @@ subroutine geo2rdr(latAcc,lonAcc,hgtAcc,azAcc,rgAcc,azoffAcc,rgoffAcc)
+     deallocate(azt,rgm)
+     deallocate(azoff,rgoff)
+     deallocate(distance)
++    deallocate(tline_prev,satx_prev,satv_prev)
+ 
+      timer1 = secnds(timer0)
+      print *, 'elapsed time = ',timer1,' seconds'

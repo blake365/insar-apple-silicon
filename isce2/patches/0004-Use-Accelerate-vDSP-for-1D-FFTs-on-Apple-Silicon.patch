@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: blake365 <68243611+blake365@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:23:33 -0500
+Subject: [PATCH 4/8] Use Accelerate vDSP for 1D FFTs on Apple Silicon
+
+On by default on arm64 macOS; turn off with -DUSE_VDSP=OFF.
+---
+ components/isceobj/Util/CMakeLists.txt     | 12 +++
+ components/isceobj/Util/src/CMakeLists.txt | 17 ++++
+ components/isceobj/Util/src/cfft1d_jpl.F   | 52 +++++++++++-
+ components/isceobj/Util/src/vdsp_fft.c     | 93 ++++++++++++++++++++++
+ 4 files changed, 173 insertions(+), 1 deletion(-)
+ create mode 100644 components/isceobj/Util/src/vdsp_fft.c
+
+diff --git a/components/isceobj/Util/CMakeLists.txt b/components/isceobj/Util/CMakeLists.txt
+index 9039589..87930e6 100644
+--- a/components/isceobj/Util/CMakeLists.txt
++++ b/components/isceobj/Util/CMakeLists.txt
+@@ -7,7 +7,16 @@ Python_add_library(offoutliers MODULE
+     )
+ target_link_libraries(offoutliers PRIVATE isce2::offoutliersLib)
+ 
++set(_vdsp_default OFF)
++if(APPLE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")
++    set(_vdsp_default ON)
++endif()
++option(USE_VDSP "Use Accelerate vDSP for 1D FFTs (Apple Silicon)" ${_vdsp_default})
++
+ add_definitions(-DHAVE_CONFIG_H -DHAVE_FFTW=1)
++if(USE_VDSP)
++    add_definitions(-DHAVE_VDSP=1)
++endif()
+ add_subdirectory(src)
+ target_include_directories(utilLib PUBLIC
+     include
+@@ -15,6 +24,9 @@ target_include_directories(utilLib PUBLIC
+ target_link_libraries(utilLib PRIVATE
+     FFTW::Float
+     )
++if(USE_VDSP)
++    target_link_libraries(utilLib PRIVATE "-framework Accelerate")
++endif()
+ 
+ isce2_add_staticlib(combinedLib
+     Library/geometry/src/geometryModule.F
+diff --git a/components/isceobj/Util/src/CMakeLists.txt b/components/isceobj/Util/src/CMakeLists.txt
+index 74fb533..6bfe875 100644
+--- a/components/isceobj/Util/src/CMakeLists.txt
++++ b/components/isceobj/Util/src/CMakeLists.txt
+@@ -60,3 +60,20 @@ isce2_add_staticlib(utilLib
+     utmtoll.F
+     zbrent.F
+     )
++
++if(USE_VDSP)
++    # GCC can't parse Apple's Accelerate/vecLib headers (clang-specific
++    # nullability + NEON type extensions). Compile vdsp_fft.c with system
++    # clang and link the resulting object into utilLib.
++    set(VDSP_FFT_OBJ "${CMAKE_CURRENT_BINARY_DIR}/vdsp_fft.o")
++    add_custom_command(
++        OUTPUT "${VDSP_FFT_OBJ}"
++        COMMAND /usr/bin/cc -arch arm64 -fPIC -O2
++                -c "${CMAKE_CURRENT_SOURCE_DIR}/vdsp_fft.c"
++                -o "${VDSP_FFT_OBJ}"
++        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vdsp_fft.c"
++        COMMENT "Compiling vdsp_fft.c with system clang"
++        VERBATIM
++    )
++    target_sources(utilLib PRIVATE "${VDSP_FFT_OBJ}")
++endif()
+diff --git a/components/isceobj/Util/src/cfft1d_jpl.F b/components/isceobj/Util/src/cfft1d_jpl.F
+index ef5ab06..c894576 100644
+--- a/components/isceobj/Util/src/cfft1d_jpl.F
++++ b/components/isceobj/Util/src/cfft1d_jpl.F
+@@ -12,11 +12,61 @@
+         end function sfftw_import_wisdom_from_filename
+       end interface
+ 
++cc
++cc Apple Accelerate / vDSP (Apple Silicon)
++cc
++
++#if defined(HAVE_VDSP)
++      interface
++        subroutine vdsp_fft_init_c() bind(C, name='vdsp_fft_init_c')
++        use, intrinsic :: iso_c_binding
++        end subroutine vdsp_fft_init_c
++
++        subroutine vdsp_fft_execute_c(c, n, dir_fftw)
++     &      bind(C, name='vdsp_fft_execute_c')
++        use, intrinsic :: iso_c_binding
++        complex(C_FLOAT_COMPLEX) :: c(*)
++        integer(C_INT), value :: n
++        integer(C_INT), value :: dir_fftw
++        end subroutine vdsp_fft_execute_c
++
++        subroutine vdsp_fft_destroy_c() bind(C, name='vdsp_fft_destroy_c')
++        use, intrinsic :: iso_c_binding
++        end subroutine vdsp_fft_destroy_c
++      end interface
++
++      integer vi
++
++      if (dir .eq. 0) then
++         do vi = 2, 17
++            if (2**vi .eq. n) go to 200
++         end do
++         write(6,*) 'vdsp: length unsupported:: ', n
++         stop
++ 200     call vdsp_fft_init_c()
++         return
++      end if
++
++      if (dir .eq. -1) then
++         call vdsp_fft_execute_c(c, n, -1)
++         return
++      end if
++
++      if (dir .eq. 1) then
++         call vdsp_fft_execute_c(c, n, 1)
++         return
++      end if
++
++      if (dir .eq. 2) then
++         call vdsp_fft_destroy_c()
++         return
++      end if
++
+ cc
+ cc HP platform and using its library
+ cc
+ 
+-#if defined(HP) || defined(HAVE_C1DFFT)
++#elif defined(HP) || defined(HAVE_C1DFFT)
+       real*4 work128k(5*131072/2)
+       real*4 work64k(5*65536/2)
+       real*4 work32k(5*32768/2)
+diff --git a/components/isceobj/Util/src/vdsp_fft.c b/components/isceobj/Util/src/vdsp_fft.c
+new file mode 100644
+index 0000000..d6f3a77
+--- /dev/null
++++ b/components/isceobj/Util/src/vdsp_fft.c
+@@ -0,0 +1,93 @@
++/*
++ * vdsp_fft.c — Accelerate/vDSP backend for cfft1d_jpl.F on Darwin arm64.
++ *
++ * One global power-of-two FFT setup (max log2n = 17, i.e. N up to 131072),
++ * reusable for any smaller size and either direction. Static split-complex
++ * scratch buffers handle the interleaved<->split conversion that ISCE2's
++ * Fortran complex*8 layout requires for vDSP.
++ *
++ * Thread-safety: thread-safe. The FFT plan (g_setup) is shared and read-only
++ * after init (vDSP_fft_zip doesn't mutate its plan). The interleaved<->split
++ * scratch arrays are _Thread_local, so each OMP thread gets its own copy.
++ * This lets callers like ampcor's correlate() run in OMP parallel regions.
++ */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <Accelerate/Accelerate.h>
++
++#define VDSP_FFT_MAX_LOG2N 17
++#define VDSP_FFT_NMAX      (1 << VDSP_FFT_MAX_LOG2N)  /* 131072 */
++
++static FFTSetup g_setup = NULL;
++static _Thread_local float g_re[VDSP_FFT_NMAX];
++static _Thread_local float g_im[VDSP_FFT_NMAX];
++
++static int ilog2_exact(int n)
++{
++    int log2n = 0;
++    int v = n;
++    while (v > 1) {
++        if (v & 1) return -1;
++        v >>= 1;
++        ++log2n;
++    }
++    return (1 << log2n) == n ? log2n : -1;
++}
++
++void vdsp_fft_init_c(void)
++{
++    if (g_setup != NULL) return;
++    g_setup = vDSP_create_fftsetup((vDSP_Length)VDSP_FFT_MAX_LOG2N, (FFTRadix)kFFTRadix2);
++    if (g_setup == NULL) {
++        fprintf(stderr, "vdsp_fft: vDSP_create_fftsetup failed for log2n=%d\n",
++                VDSP_FFT_MAX_LOG2N);
++        abort();
++    }
++}
++
++/*
++ * Execute an in-place 1D complex FFT on c (interleaved complex*8, length n).
++ * dir_fftw follows the FFTW convention:
++ *   -1  => forward  (e^{-i w t})  -> vDSP kFFTDirection_Forward
++ *   +1  => inverse  (e^{+i w t})  -> vDSP kFFTDirection_Inverse
++ * Both are unnormalized, matching FFTW; fwd(inv(x)) == n*x.
++ */
++void vdsp_fft_execute_c(float *c_interleaved, int n, int dir_fftw)
++{
++    if (g_setup == NULL) {
++        fprintf(stderr, "vdsp_fft: execute called before init (n=%d)\n", n);
++        abort();
++    }
++    if (n < 2 || n > VDSP_FFT_NMAX) {
++        fprintf(stderr, "vdsp_fft: size out of range: n=%d (max=%d)\n", n, VDSP_FFT_NMAX);
++        abort();
++    }
++    int log2n = ilog2_exact(n);
++    if (log2n < 0) {
++        fprintf(stderr, "vdsp_fft: size not power of 2: n=%d\n", n);
++        abort();
++    }
++
++    DSPSplitComplex sc;
++    sc.realp = g_re;
++    sc.imagp = g_im;
++
++    /* interleaved -> split */
++    vDSP_ctoz((const DSPComplex *)c_interleaved, 2, &sc, 1, (vDSP_Length)n);
++
++    FFTDirection dir = (dir_fftw == -1) ? (FFTDirection)kFFTDirection_Forward
++                                        : (FFTDirection)kFFTDirection_Inverse;
++    vDSP_fft_zip(g_setup, &sc, 1, (vDSP_Length)log2n, dir);
++
++    /* split -> interleaved */
++    vDSP_ztoc(&sc, 1, (DSPComplex *)c_interleaved, 2, (vDSP_Length)n);
++}
++
++void vdsp_fft_destroy_c(void)
++{
++    if (g_setup != NULL) {
++        vDSP_destroy_fftsetup(g_setup);
++        g_setup = NULL;
++    }
++}

@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: blake365 <68243611+blake365@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:23:33 -0500
+Subject: [PATCH 7/8] topsStack: run ampcor jobs in parallel in
+ estimateRangeMisreg
+
+Set the number of processes with AMPCOR_WORKERS (default 2).
+---
+ .../stack/topsStack/estimateRangeMisreg.py    | 40 ++++++++++++++-----
+ 1 file changed, 30 insertions(+), 10 deletions(-)
+
+diff --git a/contrib/stack/topsStack/estimateRangeMisreg.py b/contrib/stack/topsStack/estimateRangeMisreg.py
+index a939a0a..34b3cd8 100755
+--- a/contrib/stack/topsStack/estimateRangeMisreg.py
++++ b/contrib/stack/topsStack/estimateRangeMisreg.py
+@@ -41,6 +41,13 @@ def cmdLineParse(iargs=None):
+     return parser.parse_args(args=iargs)
+ 
+ 
++def _runAmpcor_job(job):
++    """ProcessPoolExecutor entry: unpacks (reference, secondary) and calls
++    runAmpcor. Defined at module level so it's picklable across processes."""
++    m, s = job
++    return runAmpcor(m, s)
++
++
+ def runAmpcor(reference, secondary):
+     '''
+     Run one ampcor process.
+@@ -181,16 +188,29 @@ def main(iargs=None):
+         #maxBurst = maxBurst - 1 ###For overlaps
+         maxBurst = maxBurst + 1
+ 
+-        for pair in [(referenceTop,secondaryTop), (referenceBottom,secondaryBottom)]:
+-            for ii in range(minBurst,maxBurst):
+-                mFile = pair[0].bursts[ii-minReference].image.filename
+-                sFile = pair[1].bursts[ii-minSecondary].image.filename
+-
+-                field = runAmpcor(mFile, sFile)
+-
+-                for offset in field:
+-                    rangeOffsets.append(offset.dx)
+-                    snr.append(offset.snr)
++        # The ampcor calls are independent and single-threaded, so run them
++        # concurrently. The default of 2 is low because the run files already
++        # process several pairs in parallel; raise AMPCOR_WORKERS otherwise.
++        ampcor_jobs = []
++        for pair in [(referenceTop, secondaryTop),
++                     (referenceBottom, secondaryBottom)]:
++            for ii in range(minBurst, maxBurst):
++                mFile = pair[0].bursts[ii - minReference].image.filename
++                sFile = pair[1].bursts[ii - minSecondary].image.filename
++                ampcor_jobs.append((mFile, sFile))
++
++        workers = int(os.environ.get("AMPCOR_WORKERS", "2"))
++        if workers > 1 and len(ampcor_jobs) > 1:
++            from concurrent.futures import ProcessPoolExecutor
++            with ProcessPoolExecutor(max_workers=workers) as ex:
++                fields = list(ex.map(_runAmpcor_job, ampcor_jobs))
++        else:
++            fields = [runAmpcor(m, s) for (m, s) in ampcor_jobs]
++
++        for field in fields:
++            for offset in field:
++                rangeOffsets.append(offset.dx)
++                snr.append(offset.snr)
+ 
+     ###Cull
+     mask = np.logical_and(np.array(snr) >  inps.offsetSNRThreshold, np.abs(rangeOffsets) < 1.2)

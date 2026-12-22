@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: blake365 <68243611+blake365@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:23:33 -0500
+Subject: [PATCH 2/8] Poly2D: handle array residuals from numpy.linalg.lstsq
+
+NumPy 2 returns a one-element array, which cannot be formatted with %f.
+---
+ components/isceobj/Util/Library/python/Poly2D.py | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/components/isceobj/Util/Library/python/Poly2D.py b/components/isceobj/Util/Library/python/Poly2D.py
+index 447bd35..b7cd560 100755
+--- a/components/isceobj/Util/Library/python/Poly2D.py
++++ b/components/isceobj/Util/Library/python/Poly2D.py
+@@ -377,7 +377,8 @@ print(xx[23], yy[23], z[23], gg(yy[23], xx[23]))
+ 
+         val, res, rank, eigs = np.linalg.lstsq(A,z, rcond=cond)
+         if len(res)> 0:
+-            print('Chi squared: %f'%(np.sqrt(res/(1.0*len(z)))))
++            # NumPy 2.x: lstsq residual is shape-(1,) not scalar; unwrap before %f
++            print('Chi squared: %f'%(np.sqrt(res.item()/(1.0*len(z)))))
+         else:
+             print('No chi squared value....')
+             print('Try reducing rank of polynomial.')

@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: blake365 <68243611+blake365@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:30:50 -0500
+Subject: [PATCH 2/3] Reduce memory and run time on large point sets
+
+Measure arc lengths from existing arcs instead of a dense distance matrix, find bad arcs in one pass, and remove the atmospheric phase in blocks.
+---
+ sarvey/preparation.py   | 27 +++++++++++-----------
+ sarvey/processing.py    |  9 +++++---
+ sarvey/triangulation.py | 50 +++++++++++++++++++++++++++++++----------
+ sarvey/unwrapping.py    | 13 +++++------
+ 4 files changed, 62 insertions(+), 37 deletions(-)
+
+diff --git a/sarvey/preparation.py b/sarvey/preparation.py
+index f282f0c..faadc56 100644
+--- a/sarvey/preparation.py
++++ b/sarvey/preparation.py
+@@ -307,19 +307,22 @@ def createArcsBetweenPoints(*, point_obj: Points, knn: int = None, max_arc_lengt
+     if knn is not None:
+         triang_obj.triangulateKnn(k=knn)
+ 
++    def _log_arc_stats(label: str):
++        lengths = triang_obj.arcLengths()
++        if lengths.size == 0:
++            logger.debug(f"{label} - no arcs in network.")
++            return
++        logger.debug(f"{label} - "
++                     f"Min: {np.min(lengths):.0f} m, "
++                     f"Max: {np.max(lengths):.0f} m, "
++                     f"Mean: {np.mean(lengths):.0f} m.")
++
+     logger.info(msg="remove arcs with length > {}.".format(max_arc_length))
+-    ut_mask = np.triu(triang_obj.dist_mat, k=1) != 0
+-    logger.debug(f"Triangulation arc lengths - "
+-                 f"Min: {np.min(triang_obj.dist_mat[ut_mask]):.0f} m, "
+-                 f"Max: {np.max(triang_obj.dist_mat[ut_mask]):.0f} m, "
+-                 f"Mean: {np.mean(triang_obj.dist_mat[ut_mask]):.0f} m.")
++    _log_arc_stats("Triangulation arc lengths")
+ 
+     triang_obj.removeLongArcs(max_dist=max_arc_length)
+ 
+-    logger.debug(f"Triangulation arc lengths after long arc removal - "
+-                 f"Min: {np.min(triang_obj.dist_mat[ut_mask]):.0f} m, "
+-                 f"Max: {np.max(triang_obj.dist_mat[ut_mask]):.0f} m, "
+-                 f"Mean: {np.mean(triang_obj.dist_mat[ut_mask]):.0f} m.")
++    _log_arc_stats("Triangulation arc lengths after long arc removal")
+ 
+     if not triang_obj.isConnected():
+         logger.debug("Network is not connected. Triangulating again with global delaunay...")
+@@ -329,10 +332,6 @@ def createArcsBetweenPoints(*, point_obj: Points, knn: int = None, max_arc_lengt
+     arcs = triang_obj.getArcsFromAdjMat()
+     logger.debug(f"Final number of arcs: {arcs.shape[0]}.")
+ 
+-    ut_mask = np.triu(triang_obj.dist_mat, k=1) != 0
+-    logger.debug(f"Final triangulation arc lengths - "
+-                 f"Min: {np.min(triang_obj.dist_mat[ut_mask]):.0f} m, "
+-                 f"Max: {np.max(triang_obj.dist_mat[ut_mask]):.0f} m, "
+-                 f"Mean: {np.mean(triang_obj.dist_mat[ut_mask]):.0f} m.")
++    _log_arc_stats("Final triangulation arc lengths")
+ 
+     return arcs
+diff --git a/sarvey/processing.py b/sarvey/processing.py
+index b34a6f7..ae138ed 100644
+--- a/sarvey/processing.py
++++ b/sarvey/processing.py
+@@ -953,9 +953,12 @@ class Processing:
+         aps1_ifg_phase = np.matmul(a_ifg, aps1_obj.phase.T).T
+         aps2_ifg_phase = np.matmul(a_ifg, aps2_obj.phase.T).T
+ 
+-        # correct for APS
+-        point2_obj.phase = np.angle(np.exp(1j * point2_obj.phase) * np.conjugate(np.exp(1j * aps2_ifg_phase)))
+-        point1_obj.phase = np.angle(np.exp(1j * point1_obj.phase) * np.conjugate(np.exp(1j * aps1_ifg_phase)))
++        # correct for APS: wrap the phase difference in blocks, without complex temporaries
++        for obj, aps_ifg_phase in ((point2_obj, aps2_ifg_phase), (point1_obj, aps1_ifg_phase)):
++            for start in range(0, obj.num_points, 1_000_000):
++                block = slice(start, start + 1_000_000)
++                obj.phase[block] = (obj.phase[block] - aps_ifg_phase[block] + np.pi) % (2 * np.pi) - np.pi
++        del aps1_ifg_phase, aps2_ifg_phase, aps1_obj, aps2_obj
+ 
+         demerr, vel, gamma = densifyNetwork(
+             point1_obj=point1_obj,
+diff --git a/sarvey/triangulation.py b/sarvey/triangulation.py
+index d65c318..fa36142 100644
+--- a/sarvey/triangulation.py
++++ b/sarvey/triangulation.py
+@@ -31,7 +31,7 @@
+ import time
+ from typing import Optional
+ import numpy as np
+-from scipy.spatial import Delaunay, distance_matrix, KDTree
++from scipy.spatial import Delaunay, KDTree
+ from scipy.sparse import lil_matrix, csr_matrix
+ from scipy.sparse.csgraph import connected_components
+ from logging import Logger
+@@ -55,6 +55,7 @@ class PointNetworkTriangulation:
+             Logging handler.
+         """
+         self.coord_xy = coord_xy
++        self.coord_utmxy = coord_utmxy
+         num_points = self.coord_xy.shape[0]
+         self.logger = logger
+ 
+@@ -65,17 +66,13 @@ class PointNetworkTriangulation:
+         self.adj_mat = lil_matrix((num_points, num_points), dtype=np.bool_)
+ 
+         if coord_utmxy is not None:
+-            logger.debug(f"Map coordinates available. Creating distance matrix between all {num_points} points...")
++            logger.debug(f"Map coordinates available for {num_points} points.")
+             logger.debug(f"[Min, Max] of x coordinates: "
+                          f"[{np.min(coord_utmxy[:, 0]):.2f}/{np.max(coord_utmxy[:, 0]):.2f}]")
+             logger.debug(f"[Min, Max] of y coordinates: "
+                          f"[{np.min(coord_utmxy[:, 1]):.2f}/{np.max(coord_utmxy[:, 1]):.2f}]")
+-            self.dist_mat = distance_matrix(coord_utmxy, coord_utmxy)
+-            # todo: check out alternatives:
+-            #       scipy.spatial.KDTree.sparse_distance_matrix
+-        else:  # if only global delaunay shall be computed without memory issues
+-            logger.debug("No Map coordinates given. No distance matrix calculated.")
+-            self.dist_mat = None
++        else:
++            logger.debug("No Map coordinates given.")
+ 
+     def getArcsFromAdjMat(self):
+         """Convert the adjacency matrix into a list of arcs.
+@@ -100,6 +97,26 @@ class PointNetworkTriangulation:
+         arcs = np.array(arcs)
+         return arcs
+ 
++    def arcLengths(self) -> np.ndarray:
++        """Return Euclidean distances for every arc currently in adj_mat.
++
++        Only existing arcs are evaluated, so no dense distance matrix is needed.
++        An arc stored in both directions appears twice.
++
++        Returns
++        -------
++        np.ndarray
++            1-D array of arc lengths in metres, or empty array if no UTM
++            coordinates were supplied or the network has no arcs.
++        """
++        if self.coord_utmxy is None:
++            return np.empty(0, dtype=np.float64)
++        coo = self.adj_mat.tocoo()
++        if coo.nnz == 0:
++            return np.empty(0, dtype=np.float64)
++        diffs = self.coord_utmxy[coo.row] - self.coord_utmxy[coo.col]
++        return np.sqrt((diffs * diffs).sum(axis=1))
++
+     def removeLongArcs(self, *, max_dist: float):
+         """Remove arcs from network which are longer than given threshold.
+ 
+@@ -108,9 +125,16 @@ class PointNetworkTriangulation:
+         max_dist: float
+             distance threshold on arc length in [m]
+         """
+-        mask = self.dist_mat > max_dist
+-        self.logger.debug(f"Removing {np.sum(mask)} arcs with distance longer that {max_dist}.")
+-        self.adj_mat[mask] = False
++        if self.coord_utmxy is None:
++            self.logger.debug("No UTM coords; skipping long-arc removal.")
++            return
++        coo = self.adj_mat.tocoo()
++        if coo.nnz == 0:
++            return
++        long_mask = self.arcLengths() > max_dist
++        self.logger.debug(f"Removing {int(long_mask.sum())} arcs with distance longer than {max_dist}.")
++        if long_mask.any():
++            self.adj_mat[coo.row[long_mask], coo.col[long_mask]] = False
+ 
+     def isConnected(self):
+         """Check if the network is connected."""
+@@ -147,7 +171,9 @@ class PointNetworkTriangulation:
+             idx = tree.query(self.coord_xy[p1, :], k)[1]
+             self.adj_mat[p1, idx] = True
+             count += 1
+-            prog_bar.update(value=count + 1, every=int(num_points / (num_points / 5)),
++            # `every` must be a Python int — numpy int16 overflows at 2^15 which
++            # trips mintpy's progressBar on frames with > 32k points.
++            prog_bar.update(value=count + 1, every=max(1, num_points // 5),
+                             suffix='{}/{} points triangulated'.format(count + 1, num_points + 1))
+         prog_bar.close()
+         m, s = divmod(time.time() - start_time, 60)
+diff --git a/sarvey/unwrapping.py b/sarvey/unwrapping.py
+index 91ab3f8..a7f5887 100644
+--- a/sarvey/unwrapping.py
++++ b/sarvey/unwrapping.py
+@@ -689,17 +689,14 @@ def removeBadArcsIteratively(*,
+ 
+     # Identify bad arcs that are not part of the MST
+     bad_arc_mask = (net_obj.gamma < quality_thrsh).ravel()
+-    bad_arcs = [
+-        (arc[0], arc[1]) for idx, arc in enumerate(net_obj.arcs)
+-        if bad_arc_mask[idx] and (arc[0], arc[1]) not in mst_edges and (arc[1], arc[0]) not in mst_edges
+-    ]
+-    logger.info(msg="Removing {} bad arc(s)".format(len(bad_arcs)))
+-
+-    # Remove the bad arcs
+     bad_arc_indices = [
+         idx for idx, arc in enumerate(net_obj.arcs)
+-        if (arc[0], arc[1]) in bad_arcs or (arc[1], arc[0]) in bad_arcs
++        if bad_arc_mask[idx]
++        and (arc[0], arc[1]) not in mst_edges
++        and (arc[1], arc[0]) not in mst_edges
+     ]
++    logger.info(msg="Removing {} bad arc(s)".format(len(bad_arc_indices)))
++
+     mask = np.ones(net_obj.num_arcs, dtype=bool)
+     mask[bad_arc_indices] = False
+     net_obj.removeArcs(mask=mask)

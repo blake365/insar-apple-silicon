@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: blake365 <68243611+blake365@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:23:33 -0500
+Subject: [PATCH 1/8] ALOS: declare get_clock with its full prototype
+
+Empty parameter lists mean "no arguments" in C23, the default in GCC 15 and later.
+---
+ .../isceobj/Sensor/src/ALOS_pre_process/read_ALOSE_data.c   | 4 ++--
+ .../isceobj/Sensor/src/ALOS_pre_process/read_ALOS_data.c    | 6 +++---
+ 2 files changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/components/isceobj/Sensor/src/ALOS_pre_process/read_ALOSE_data.c b/components/isceobj/Sensor/src/ALOS_pre_process/read_ALOSE_data.c
+index 8bfee86..f736c89 100644
+--- a/components/isceobj/Sensor/src/ALOS_pre_process/read_ALOSE_data.c
++++ b/components/isceobj/Sensor/src/ALOS_pre_process/read_ALOSE_data.c
+@@ -94,7 +94,7 @@ long read_ALOSE_data (FILE *imagefile, FILE *outfile, struct PRM *prm, long *byt
+ 	int	header_size, line_prefix_size;
+ 	double pri;
+ 
+-        double 	get_clock_ALOSE();
++        double 	get_clock_ALOSE(struct sardata_info_ALOSE sdr, double tbias);
+ 
+ 	settable(12345);
+ 
+@@ -330,7 +330,7 @@ long nitems;
+ /***************************************************************************/
+ int assign_sardata_params_ALOSE(struct PRM *prm, int line_prefix_size, int *line_suffix_size, int *record_length0)
+ {
+-double get_clock();
++double get_clock(struct sardata_info sdr, double tbias);
+ 
+ 	prm->prf = sdr.PRF;
+ 	prm->pulsedur = (1e-9)*sdr.chirp_length;
+diff --git a/components/isceobj/Sensor/src/ALOS_pre_process/read_ALOS_data.c b/components/isceobj/Sensor/src/ALOS_pre_process/read_ALOS_data.c
+index 32d16b2..dbffef8 100644
+--- a/components/isceobj/Sensor/src/ALOS_pre_process/read_ALOS_data.c
++++ b/components/isceobj/Sensor/src/ALOS_pre_process/read_ALOS_data.c
+@@ -85,7 +85,7 @@ long read_ALOS_data (FILE *imagefile, FILE *outfile, struct PRM *prm, long *byte
+         int 	n, m, ishift, shift, shift0, npatch_max;
+ 	int	header_size, line_prefix_size;
+ 
+-        double 	get_clock();
++        double 	get_clock(struct sardata_info sdr, double tbias);
+ 
+ 	settable(12345);
+ 
+@@ -311,7 +311,7 @@ long nitems;
+ /***************************************************************************/
+ int assign_sardata_params(struct PRM *prm, int line_prefix_size, int *line_suffix_size, int *record_length0)
+ {
+-double get_clock();
++double get_clock(struct sardata_info sdr, double tbias);
+ 
+ 	prm->prf = sdr.PRF;
+ 	prm->pulsedur = (1e-9)*sdr.chirp_length;
+@@ -382,7 +382,7 @@ int set_file_position(FILE *imagefile, long *byte_offset, int header_size)
+ }
+ /***************************************************************************/
+ int reset_params(struct PRM *prm, long *byte_offset, int *n, int *m) {
+-	double get_clock();
++	double get_clock(struct sardata_info sdr, double tbias);
+ 
+ 	prm->SC_clock_start =  get_clock(sdr, tbias);
+ 	prm->prf = sdr.PRF;

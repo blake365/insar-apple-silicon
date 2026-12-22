@@ -1,0 +1,36 @@
+diff --git a/mintpy/unwrap_error_phase_closure.py b/mintpy/unwrap_error_phase_closure.py
+index c4c871d..d72a5fd 100644
+--- a/mintpy/unwrap_error_phase_closure.py
++++ b/mintpy/unwrap_error_phase_closure.py
+@@ -294,18 +294,19 @@ def get_common_region_int_ambiguity(ifgram_file, cc_mask_file, water_mask_file=N
+         #sort regions by size to facilitate the region matching later
+         common_regions.sort(key=lambda x: x.area, reverse=True)
+ 
+-        # plot sample result
+-        fig_size = pp.auto_figure_size(label_img.shape, disp_cbar=False)
+-        fig, ax = plt.subplots(figsize=fig_size)
+-        ax.imshow(label_img, cmap='jet')
+-        for common_reg in common_regions:
+-            ax.plot(common_reg.sample_coords[:,1],
+-                    common_reg.sample_coords[:,0], 'k.', ms=2)
+-        pp.auto_flip_direction(stack_obj.metadata, ax, print_msg=False)
+-        out_img = 'common_region_sample.png'
+-        fig.savefig(out_img, bbox_inches='tight', transparent=True, dpi=300)
+-        print('saved common regions and sample pixels to file', out_img)
+-        plt.close(fig)
++        # plot sample result, unless MINTPY_SKIP_DIAGNOSTIC_PLOTS=1
++        if os.environ.get('MINTPY_SKIP_DIAGNOSTIC_PLOTS', '0') != '1':
++            fig_size = pp.auto_figure_size(label_img.shape, disp_cbar=False)
++            fig, ax = plt.subplots(figsize=fig_size)
++            ax.imshow(label_img, cmap='jet')
++            for common_reg in common_regions:
++                ax.plot(common_reg.sample_coords[:,1],
++                        common_reg.sample_coords[:,0], 'k.', ms=2)
++            pp.auto_flip_direction(stack_obj.metadata, ax, print_msg=False)
++            out_img = 'common_region_sample.png'
++            fig.savefig(out_img, bbox_inches='tight', transparent=True, dpi=300)
++            print('saved common regions and sample pixels to file', out_img)
++            plt.close(fig)
+ 
+     return common_regions
+ 
